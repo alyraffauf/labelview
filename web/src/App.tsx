@@ -14,7 +14,7 @@ import {
   fetchSubjectEvents,
   resolveHandle,
 } from './api'
-import { fmtCompact, fmtFull, fmtRelTime, hostOf, shortDid, shortSubject } from './format'
+import { encodeDid, fmtCompact, fmtFull, fmtRelTime, hostOf, shortDid, shortSubject } from './format'
 
 type Theme = 'light' | 'dark'
 type StatusBucket = 'all' | 'quiet' | 'catching' | 'unreachable'
@@ -606,7 +606,7 @@ export function App() {
                 <div class="topbar-actions">
                   <a
                     class="btn"
-                    href={`https://bsky.app/profile/${encodeURIComponent(did())}`}
+                    href={`https://bsky.app/profile/${encodeDid(did())}`}
                     target="_blank"
                     rel="noreferrer"
                   >

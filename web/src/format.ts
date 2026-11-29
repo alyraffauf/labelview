@@ -34,6 +34,10 @@ export function shortDid(did: string): string {
   return `${did.slice(0, 14)}…${did.slice(-6)}`
 }
 
+export function encodeDid(did: string): string {
+  return encodeURIComponent(did).replace(/%3A/g, ':')
+}
+
 export function hostOf(endpoint?: string): string {
   if (!endpoint) return '—'
   try {
@@ -48,7 +52,7 @@ export function shortSubject(uri: string): { kind: string; label: string; bskyUr
     return {
       kind: 'account',
       label: shortDid(uri),
-      bskyUrl: `https://bsky.app/profile/${encodeURIComponent(uri)}`,
+      bskyUrl: `https://bsky.app/profile/${encodeDid(uri)}`,
       pdslsUrl: `https://pdsls.dev/at://${uri}`,
     }
   }
@@ -60,7 +64,7 @@ export function shortSubject(uri: string): { kind: string; label: string; bskyUr
     return {
       kind: 'post',
       label: `${shortDid(repo)} / ${rkey}`,
-      bskyUrl: `https://bsky.app/profile/${encodeURIComponent(repo)}/post/${encodeURIComponent(rkey)}`,
+      bskyUrl: `https://bsky.app/profile/${encodeDid(repo)}/post/${encodeURIComponent(rkey)}`,
       pdslsUrl,
     }
   }
@@ -68,7 +72,7 @@ export function shortSubject(uri: string): { kind: string; label: string; bskyUr
     return {
       kind: 'list',
       label: `${shortDid(repo)} / ${rkey}`,
-      bskyUrl: `https://bsky.app/profile/${encodeURIComponent(repo)}/lists/${encodeURIComponent(rkey)}`,
+      bskyUrl: `https://bsky.app/profile/${encodeDid(repo)}/lists/${encodeURIComponent(rkey)}`,
       pdslsUrl,
     }
   }
@@ -76,7 +80,7 @@ export function shortSubject(uri: string): { kind: string; label: string; bskyUr
     return {
       kind: 'profile',
       label: shortDid(repo),
-      bskyUrl: `https://bsky.app/profile/${encodeURIComponent(repo)}`,
+      bskyUrl: `https://bsky.app/profile/${encodeDid(repo)}`,
       pdslsUrl,
     }
   }
