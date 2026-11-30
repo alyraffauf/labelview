@@ -39,6 +39,14 @@ type Sink interface {
 	ReplaceRegistry(context.Context, RegistrySnapshot) error
 }
 
+// BatchSink is optionally implemented by sinks that can persist multiple
+// consecutive label frames in one durable transaction. If any frame in the
+// batch fails deterministic validation, ApplyLabelsBatch returns *RejectedFrame
+// and the stream falls back to per-frame ApplyLabels/Quarantine.
+type BatchSink interface {
+	ApplyLabelsBatch(context.Context, []Labels) error
+}
+
 // Gap describes an exclusive sequence interval preceding a frame.
 type Gap struct {
 	After  int64

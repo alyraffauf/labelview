@@ -96,7 +96,7 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return 0, 0, err
 	}

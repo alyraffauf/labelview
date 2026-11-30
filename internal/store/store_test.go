@@ -307,3 +307,198 @@ func TestStatsAggregation(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", st)
 	}
 }
+
+func TestCompactStorageV2FeaturesAndQueryPlans(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "compact.db")
+
+	// Fresh database enables incremental auto_vacuum automatically.
+	db, err := OpenWithOptions(ctx, dbPath, Options{
+		StoreRawCBOR:       false,
+		StoreSignatures:    false,
+		StoreQuarantineRaw: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var autoVacuum int
+	if err := db.db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil || autoVacuum != 2 {
+		t.Fatalf("fresh DB auto_vacuum = %d (%v), want 2 (INCREMENTAL)", autoVacuum, err)
+	}
+
+	// ApplyFrames batches multiple relay frames atomically.
+	base := time.Date(2026, 6, 1, 12, 0, 0, 123456000, time.UTC)
+	if err := db.ApplyFrames(ctx, []Frame{
+		{
+			Sequence: 10, ReceivedAt: base,
+			Events: []Event{{
+				UpstreamSequence: 1, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
+				SubjectURI: "at://did:plc:repo1/app.bsky.feed.post/3k1", Value: "spam",
+				CreatedAt: base, CreatedKey: "2026-06-01T12:00:00.123456",
+			}},
+		},
+		{
+			Sequence: 11, ReceivedAt: base.Add(time.Second),
+			Events: []Event{{
+				UpstreamSequence: 2, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
+				SubjectURI: "did:plc:acct1", Value: "spam",
+				CreatedAt: base.Add(time.Second),
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := db.State(ctx)
+	if err != nil || st.Cursor != 11 {
+		t.Fatalf("state after ApplyFrames = %+v, %v", st, err)
+	}
+
+	// QuarantineFrame persists raw when StoreQuarantineRaw=true, and reopening
+	// with StoreQuarantineRaw=false prunes existing payloads and omits new ones.
+	if err := db.QuarantineFrame(ctx, Quarantine{
+		Sequence: 12, Reason: "BadFrame", Raw: []byte("raw-cbor-bytes"), ReceivedAt: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := OpenWithOptions(ctx, dbPath, Options{
+		StoreRawCBOR:       false,
+		StoreSignatures:    false,
+		StoreQuarantineRaw: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	if err := db2.QuarantineFrame(ctx, Quarantine{
+		Sequence: 13, Reason: "BadFrame2", Raw: []byte("more-raw"), ReceivedAt: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	qframes, err := db2.ListQuarantinedFrames(ctx)
+	if err != nil || len(qframes) != 2 {
+		t.Fatalf("quarantined = %+v, %v", qframes, err)
+	}
+	for _, qf := range qframes {
+		if len(qf.Raw) != 0 {
+			t.Fatalf("quarantined seq %d still has %d raw bytes", qf.Sequence, len(qf.Raw))
+		}
+	}
+
+	// Verify Vacuum and IncrementalVacuum both succeed.
+	if err := db2.Vacuum(ctx); err != nil {
+		t.Fatalf("Vacuum: %v", err)
+	}
+	if err := db2.IncrementalVacuum(ctx, 100); err != nil {
+		t.Fatalf("IncrementalVacuum: %v", err)
+	}
+
+	// Verify labeled_records queries use indexes on VIRTUAL repo and collection_id.
+	for name, q := range map[string]struct {
+		sql   string
+		index string
+		args  []any
+	}{
+		"repo_sort": {
+			sql: `SELECT r.id FROM labeled_records r
+				WHERE r.repo = ? AND r.deleted = 0
+				ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT 10`,
+			index: "labeled_records_repo_sort",
+			args:  []any{"did:plc:repo1"},
+		},
+		"repo_collection_sort": {
+			sql: `SELECT r.id FROM labeled_records r
+				WHERE r.repo = ? AND r.collection_id = ? AND r.deleted = 0
+				ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT 10`,
+			index: "labeled_records_repo_collection_sort",
+			args:  []any{"did:plc:repo1", int64(1)},
+		},
+	} {
+		rows, err := db2.readDB.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q.sql, q.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		joined := strings.Join(plan, " | ")
+		if !strings.Contains(joined, q.index) || strings.Contains(joined, "USE TEMP B-TREE") || strings.Contains(joined, "SCAN ") {
+			t.Fatalf("%s bad plan: %q", name, joined)
+		}
+	}
+}
+
+func TestUpgradeFromMigration11To12(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade12.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrations, err := fs.Sub(migrationFiles, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, rawDB, migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(ctx, 11); err != nil {
+		rawDB.Close()
+		t.Fatalf("migrate up to v11: %v", err)
+	}
+
+	// Seed v11 rows across relay events, origin events, account_label_state, and labeled_records.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO labeler_ids (id, did) VALUES (1, 'did:plc:lbl1');
+		INSERT INTO label_events (
+			id, sequence, upstream_sequence, batch_position, labeler_id,
+			subject_uri, subject_cid, value, negated,
+			created_sec, created_nsec, created_sub,
+			expires_sec, expires_nsec, received_sec, received_nsec,
+			signature, raw_cbor, via, canonical_hash
+		) VALUES
+			(1, 50, 1, 0, 1, 'did:plc:acct1', '', 'porn', 0, 1780000000, 500000000, '7', NULL, 0, 1780000001, 0, NULL, NULL, 0, X'0102030405060708090a0b0c0d0e0f10'),
+			(2, NULL, 2, 0, 1, 'at://did:plc:repo1/app.bsky.feed.post/3kpost', 'bafycid1', 'porn', 0, 1780000010, 250000000, '', NULL, 0, 1780000011, 0, NULL, NULL, 1, X'1112131415161718191a1b1c1d1e1f20');
+		UPDATE labeled_records SET cid = 'bafycid1', created_at = '2026-05-28T20:26:45.1234567891', sort_key = '2026-05-28T20:26:45.1234567891'
+		WHERE uri = 'at://did:plc:repo1/app.bsky.feed.post/3kpost';
+	`); err != nil {
+		rawDB.Close()
+		t.Fatalf("seed v11: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen through Store.Open so migration 12 runs end-to-end.
+	upgraded := openTestStore(t, dbPath)
+
+	accts, _, err := upgraded.ListLabeledAccounts(ctx, AccountQuery{LabelerDID: "did:plc:lbl1", Value: "porn", ActiveOnly: true, Limit: 10})
+	if err != nil || len(accts) != 1 || accts[0].DID != "did:plc:acct1" || accts[0].LatestSub != "7" {
+		t.Fatalf("upgraded accounts = %+v, %v", accts, err)
+	}
+	recs, _, err := upgraded.ListLabeledRecords(ctx, RecordQuery{DID: "did:plc:repo1", Collection: "app.bsky.feed.post", Limit: 10})
+	if err != nil || len(recs) != 1 || recs[0].CID != "bafycid1" || recs[0].CreatedAt != "2026-05-28T20:26:45.1234567891Z" {
+		t.Fatalf("upgraded records = %+v, %v", recs, err)
+	}
+	cols, err := upgraded.ListRepoCollections(ctx, "did:plc:repo1", false)
+	if err != nil || len(cols) != 1 || cols[0].Collection != "app.bsky.feed.post" || cols[0].Count != 1 {
+		t.Fatalf("upgraded collections = %+v, %v", cols, err)
+	}
+	targets, _, err := upgraded.ListActiveTargets(ctx, TargetQuery{LabelerDID: "did:plc:lbl1", Value: "porn", Limit: 10})
+	if err != nil || len(targets) != 2 {
+		t.Fatalf("upgraded targets = %+v, %v", targets, err)
+	}
+}

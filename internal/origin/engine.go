@@ -47,13 +47,13 @@ const (
 	atProtoLabelerServiceID     = "#atproto_labeler"
 	atProtoLabelerType          = "AtprotoLabeler"
 	revisitInitialIdleTimeout   = 10 * time.Second
-	originBatchMaxFrames        = 2000
-	originBatchMaxEvents        = 5000
+	originBatchMaxFrames        = 500
+	originBatchMaxEvents        = 1500
 )
 
 // originBatchFlushDelay bounds how long a partial batch waits before flushing
 // to SQLite; variable so tests can exercise mid-stream flushes quickly.
-var originBatchFlushDelay = time.Second
+var originBatchFlushDelay = 500 * time.Millisecond
 
 type Config struct {
 	// Workers bounds concurrent origin visits.

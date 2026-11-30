@@ -92,6 +92,10 @@ type Config struct {
 	// OmitSignatures skips persisting label signatures in label_events.signature
 	// to reduce database size when cryptographic signature archival is not needed.
 	OmitSignatures bool
+	// OmitQuarantineRaw skips persisting raw CBOR payloads in
+	// quarantined_frames.raw (and clears existing payloads on startup) while
+	// keeping quarantine sequence/reason audit rows intact.
+	OmitQuarantineRaw bool
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -118,10 +122,11 @@ func Run(ctx context.Context, config Config) error {
 	}
 
 	db, err := store.OpenWithOptions(ctx, databasePath, store.Options{
-		CacheSizeMB:     config.SQLiteCacheMB,
-		ReadConns:       config.SQLiteReadConns,
-		StoreRawCBOR:    !config.OmitRawCBOR,
-		StoreSignatures: !config.OmitSignatures,
+		CacheSizeMB:        config.SQLiteCacheMB,
+		ReadConns:          config.SQLiteReadConns,
+		StoreRawCBOR:       !config.OmitRawCBOR,
+		StoreSignatures:    !config.OmitSignatures,
+		StoreQuarantineRaw: !config.OmitQuarantineRaw,
 	})
 	if err != nil {
 		return err

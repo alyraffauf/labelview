@@ -48,31 +48,59 @@ func (s sink) Cursor(ctx context.Context) (*int64, error) {
 // touching the cursor; any other failure is transient and replayed after
 // reconnecting.
 func (s sink) ApplyLabels(ctx context.Context, batch relay.Labels) error {
+	frame, err := convertLabelBatch(batch, time.Now())
+	if err != nil {
+		return err
+	}
+	return s.store.ApplyFrame(ctx, frame)
+}
+
+// ApplyLabelsBatch converts and applies multiple consecutive relay label
+// frames in a single SQLite transaction. Any deterministic validation error
+// returns *relay.RejectedFrame without touching the store so the caller can
+// fall back to per-frame quarantine isolation.
+func (s sink) ApplyLabelsBatch(ctx context.Context, batches []relay.Labels) error {
+	if len(batches) == 0 {
+		return nil
+	}
+	now := time.Now()
+	frames := make([]store.Frame, len(batches))
+	for i, batch := range batches {
+		frame, err := convertLabelBatch(batch, now)
+		if err != nil {
+			return err
+		}
+		frames[i] = frame
+	}
+	return s.store.ApplyFrames(ctx, frames)
+}
+
+func convertLabelBatch(batch relay.Labels, receivedAt time.Time) (store.Frame, error) {
 	if batch.RejectReason != "" {
-		return &relay.RejectedFrame{Reason: batch.RejectReason}
+		return store.Frame{}, &relay.RejectedFrame{Reason: batch.RejectReason}
 	}
 	if _, err := syntax.ParseDID(batch.Src); err != nil {
-		return &relay.RejectedFrame{Reason: fmt.Sprintf(
+		return store.Frame{}, &relay.RejectedFrame{Reason: fmt.Sprintf(
 			"InvalidBatchDID: batch %d src %q is not a valid DID: %v", batch.Seq, batch.Src, err)}
 	}
 	if len(batch.RawLabels) != len(batch.Labels) {
-		return &relay.RejectedFrame{Reason: fmt.Sprintf(
+		return store.Frame{}, &relay.RejectedFrame{Reason: fmt.Sprintf(
 			"MalformedBatch: batch %d decoded %d labels but %d raw encodings",
 			batch.Seq, len(batch.Labels), len(batch.RawLabels))}
 	}
 	frame := store.Frame{
 		Sequence: batch.Seq, Gaps: storageGaps(batch.Gaps),
-		ReceivedAt: time.Now(),
+		ReceivedAt: receivedAt,
 		Events:     make([]store.Event, len(batch.Labels)),
 	}
 	for position, label := range batch.Labels {
 		event, reason := labelutil.Convert(batch.Src, position, batch.UpstreamSeq, label, batch.RawLabels[position])
 		if reason != "" {
-			return &relay.RejectedFrame{Reason: reason}
+			return store.Frame{}, &relay.RejectedFrame{Reason: reason}
 		}
 		frame.Events[position] = event
 	}
-	return s.store.ApplyFrame(ctx, frame)
+	return frame, nil
 }
 
 // ApplyService stores a labeler service declaration event and its raw CBOR

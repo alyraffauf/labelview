@@ -393,3 +393,83 @@ func TestBootstrapFloorOneDoesNotRecordEmptyPreRetentionGap(t *testing.T) {
 		t.Fatalf("gaps = %+v, want %+v", sink.gaps, wantGaps)
 	}
 }
+
+type batchTestSink struct {
+	testSink
+	batchCalls int
+	rejectSeq  int64
+}
+
+func (s *batchTestSink) ApplyLabels(ctx context.Context, batch Labels) error {
+	if batch.Seq == s.rejectSeq {
+		return &RejectedFrame{Reason: "SyntheticReject"}
+	}
+	return s.testSink.ApplyLabels(ctx, batch)
+}
+
+func (s *batchTestSink) ApplyLabelsBatch(ctx context.Context, batches []Labels) error {
+	s.batchCalls++
+	for _, b := range batches {
+		if b.Seq == s.rejectSeq {
+			return &RejectedFrame{Reason: "SyntheticReject"}
+		}
+	}
+	for _, b := range batches {
+		if err := s.testSink.ApplyLabels(ctx, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestStreamBatchingAndQuarantineFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := int64(9)
+	sink := &batchTestSink{rejectSeq: 12}
+	sink.cursor = &start
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/xrpc/community.labeler.sync.getLabelers":
+			_, _ = writer.Write([]byte(`{"labelers":[]}`))
+		case "/xrpc/community.labeler.sync.subscribeLabelers":
+			conn, err := websocket.Accept(writer, request, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.CloseNow()
+			for seq := int64(10); seq <= 14; seq++ {
+				writeTestFrame(t, ctx, conn, map[string]any{"op": 1, "t": "#labels"}, map[string]any{
+					"seq": seq, "upstreamSeq": seq, "src": "did:plc:lbl",
+					"labels": []map[string]any{{
+						"src": "did:plc:lbl", "uri": "did:plc:subj", "val": "ok",
+						"cts": "2026-05-01T00:00:00Z",
+					}},
+				})
+			}
+			writeTestFrame(t, ctx, conn, map[string]any{"op": -1}, map[string]any{"error": "FutureCursor"})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(Config{URL: server.URL}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Run(ctx)
+	var streamErr *streamError
+	if !errors.As(err, &streamErr) || streamErr.Code != "FutureCursor" {
+		t.Fatalf("Run error = %v, want FutureCursor", err)
+	}
+	if len(sink.quarantined) != 1 || sink.quarantined[0].Seq != 12 {
+		t.Fatalf("quarantined = %+v, want seq 12", sink.quarantined)
+	}
+	if len(sink.labels) != 4 {
+		t.Fatalf("applied labels = %d, want 4 (seqs 10, 11, 13, 14)", len(sink.labels))
+	}
+}

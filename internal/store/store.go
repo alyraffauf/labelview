@@ -56,15 +56,28 @@ type Options struct {
 	// StoreSignatures persists label cryptographic signatures in
 	// label_events.signature.
 	StoreSignatures bool
+	// StoreQuarantineRaw persists raw CBOR bytes of quarantined relay frames
+	// in quarantined_frames.raw. When false, audit metadata (sequence, reason,
+	// received_at) is kept with an empty payload and existing raw payloads are
+	// cleared on startup.
+	StoreQuarantineRaw bool
 }
 
 type Store struct {
-	db              *sql.DB
-	readDB          *sql.DB
-	storeRawCBOR    bool
-	storeSignatures bool
-	labelerMu       sync.RWMutex
-	labelerIDs      map[string]int64
+	db                 *sql.DB
+	readDB             *sql.DB
+	storeRawCBOR       bool
+	storeSignatures    bool
+	storeQuarantineRaw bool
+	labelerMu          sync.RWMutex
+	labelerIDs         map[string]int64
+	valueMu            sync.RWMutex
+	valueIDs           map[string]int64
+	collectionMu       sync.RWMutex
+	collectionIDs      map[string]int64
+	writeGateMu        sync.Mutex
+	writeGateCond      *sync.Cond
+	relayWriters       int
 }
 
 type Labeler struct {
@@ -360,9 +373,10 @@ func canonicalHash(labelerDID, subjectURI, subjectCID, value string, negated boo
 
 func Open(ctx context.Context, path string) (*Store, error) {
 	return OpenWithOptions(ctx, path, Options{
-		CacheSizeMB:     DefaultCacheSizeMB,
-		StoreRawCBOR:    true,
-		StoreSignatures: true,
+		CacheSizeMB:        DefaultCacheSizeMB,
+		StoreRawCBOR:       true,
+		StoreSignatures:    true,
+		StoreQuarantineRaw: true,
 	})
 }
 
@@ -425,13 +439,28 @@ func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, er
 		readDB = pool
 	}
 
-	return &Store{
-		db:              db,
-		readDB:          readDB,
-		storeRawCBOR:    opts.StoreRawCBOR,
-		storeSignatures: opts.StoreSignatures,
-		labelerIDs:      make(map[string]int64),
-	}, nil
+	if !opts.StoreQuarantineRaw {
+		if _, err := db.ExecContext(ctx, `UPDATE quarantined_frames SET raw = X'' WHERE length(raw) > 0`); err != nil {
+			if readDB != db {
+				readDB.Close()
+			}
+			db.Close()
+			return nil, fmt.Errorf("prune quarantined frame payloads: %w", err)
+		}
+	}
+
+	s := &Store{
+		db:                 db,
+		readDB:             readDB,
+		storeRawCBOR:       opts.StoreRawCBOR,
+		storeSignatures:    opts.StoreSignatures,
+		storeQuarantineRaw: opts.StoreQuarantineRaw,
+		labelerIDs:         make(map[string]int64),
+		valueIDs:           make(map[string]int64),
+		collectionIDs:      make(map[string]int64),
+	}
+	s.writeGateCond = sync.NewCond(&s.writeGateMu)
+	return s, nil
 }
 
 func isFileBackedPath(path string) bool {
@@ -455,6 +484,12 @@ func migrate(ctx context.Context, db *sql.DB, path string, cacheSizeMB int) erro
 			dir := filepath.Dir(path)
 			tempDirPragma = fmt.Sprintf("PRAGMA temp_store_directory = '%s'; ", strings.ReplaceAll(dir, "'", "''"))
 		}
+	}
+	var pageCount int64
+	if err := db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pageCount); err == nil && pageCount == 0 {
+		// Enable incremental auto_vacuum on brand-new databases so freed pages
+		// can be reclaimed without a full offline VACUUM.
+		_, _ = db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`)
 	}
 	pragmas := fmt.Sprintf(
 		"%sPRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; "+
@@ -530,6 +565,113 @@ func (s *Store) lookupLabelerID(ctx context.Context, did string) (int64, bool, e
 	return id, true, nil
 }
 
+func (s *Store) lookupValueID(ctx context.Context, value string) (int64, bool, error) {
+	s.valueMu.RLock()
+	id, ok := s.valueIDs[value]
+	s.valueMu.RUnlock()
+	if ok {
+		return id, true, nil
+	}
+	err := s.readDB.QueryRowContext(ctx, `SELECT id FROM label_values WHERE value = ?`, value).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	s.valueMu.Lock()
+	s.valueIDs[value] = id
+	s.valueMu.Unlock()
+	return id, true, nil
+}
+
+func (s *Store) lookupCollectionID(ctx context.Context, nsid string) (int64, bool, error) {
+	s.collectionMu.RLock()
+	id, ok := s.collectionIDs[nsid]
+	s.collectionMu.RUnlock()
+	if ok {
+		return id, true, nil
+	}
+	err := s.readDB.QueryRowContext(ctx, `SELECT id FROM record_collections WHERE nsid = ?`, nsid).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	s.collectionMu.Lock()
+	s.collectionIDs[nsid] = id
+	s.collectionMu.Unlock()
+	return id, true, nil
+}
+
+// beginRelayWrite reserves priority for a live relay write transaction so
+// background backfill and record-enrichment writers yield until the relay
+// commit finishes.
+func (s *Store) beginRelayWrite(ctx context.Context) (*sql.Tx, func(), error) {
+	s.writeGateMu.Lock()
+	s.relayWriters++
+	s.writeGateMu.Unlock()
+	done := func() {
+		s.writeGateMu.Lock()
+		s.relayWriters--
+		if s.relayWriters == 0 {
+			s.writeGateCond.Broadcast()
+		}
+		s.writeGateMu.Unlock()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	return tx, done, nil
+}
+
+// beginBackgroundWrite waits while any live relay write is active or queued,
+// then opens a SQLite write transaction for backfill or record enrichment.
+func (s *Store) beginBackgroundWrite(ctx context.Context) (*sql.Tx, error) {
+	s.writeGateMu.Lock()
+	if s.relayWriters > 0 {
+		stop := context.AfterFunc(ctx, func() {
+			s.writeGateMu.Lock()
+			s.writeGateCond.Broadcast()
+			s.writeGateMu.Unlock()
+		})
+		for s.relayWriters > 0 && ctx.Err() == nil {
+			s.writeGateCond.Wait()
+		}
+		stop()
+	}
+	s.writeGateMu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.db.BeginTx(ctx, nil)
+}
+
+// Vacuum enables incremental auto_vacuum and compacts the database file,
+// reclaiming freelist pages and B-tree slack.
+func (s *Store) Vacuum(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return fmt.Errorf("enable incremental auto_vacuum: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+		return fmt.Errorf("vacuum database: %w", err)
+	}
+	return nil
+}
+
+// IncrementalVacuum returns up to pages freelist pages to the filesystem when
+// the database has auto_vacuum = INCREMENTAL enabled.
+func (s *Store) IncrementalVacuum(ctx context.Context, pages int) error {
+	if pages <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages))
+	return err
+}
+
 func (s *Store) Close() error {
 	var readErr error
 	if s.readDB != nil && s.readDB != s.db {
@@ -593,6 +735,54 @@ func NormalizeCreationKey(key string) string {
 		key = strings.TrimSuffix(key, ".")
 	}
 	return key
+}
+
+// formatCreationKey reconstructs a normalized UTC creation key from integer
+// seconds, nanoseconds, and any trimmed sub-nanosecond digits.
+func formatCreationKey(sec, nsec int64, sub string) string {
+	base := time.Unix(sec, 0).UTC().Format(CreationKeyFormat)
+	if nsec == 0 && sub == "" {
+		return base
+	}
+	frac := strings.TrimRight(fmt.Sprintf("%09d", nsec)+sub, "0")
+	if frac == "" {
+		return base
+	}
+	return base + "." + frac
+}
+
+// parseCreationKey splits a normalized UTC creation key (with or without
+// trailing 'Z') into Unix seconds, nanoseconds, and sub-nanosecond tail.
+func parseCreationKey(key string) (sec, nsec int64, sub string, ok bool) {
+	key = NormalizeCreationKey(key)
+	if key == "" {
+		return 0, 0, "", false
+	}
+	base, frac, hasFrac := strings.Cut(key, ".")
+	t, err := time.Parse(CreationKeyFormat, base)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	sec = t.UTC().Unix()
+	if !hasFrac || frac == "" {
+		return sec, 0, "", true
+	}
+	nanoPart := frac
+	if len(nanoPart) > 9 {
+		sub = strings.TrimRight(nanoPart[9:], "0")
+		nanoPart = nanoPart[:9]
+	}
+	for len(nanoPart) < 9 {
+		nanoPart += "0"
+	}
+	for i := range 9 {
+		c := nanoPart[i]
+		if c < '0' || c > '9' {
+			return 0, 0, "", false
+		}
+		nsec = nsec*10 + int64(c-'0')
+	}
+	return sec, nsec, sub, true
 }
 
 func encodeTime(value time.Time) string {

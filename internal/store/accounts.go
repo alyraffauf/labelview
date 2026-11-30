@@ -64,6 +64,13 @@ func (s *Store) ListLabeledAccounts(ctx context.Context, query AccountQuery) ([]
 	if !found {
 		return []LabeledAccount{}, nil, nil
 	}
+	valueID, found, err := s.lookupValueID(ctx, query.Value)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return []LabeledAccount{}, nil, nil
+	}
 
 	now := query.Now.UTC()
 	if now.IsZero() {
@@ -77,8 +84,8 @@ func (s *Store) ListLabeledAccounts(ctx context.Context, query AccountQuery) ([]
 		profile_sec, profile_nsec, profile_sub, profile_upstream_seq, profile_batch_pos, profile_event_id, profile_until_sec, profile_until_nsec,
 		latest_sec, latest_nsec, latest_sub, active_until_sec, active_until_nsec
 	FROM account_label_state
-	WHERE labeler_id = ? AND value = ?`
-	args := []any{labelerID, query.Value}
+	WHERE labeler_id = ? AND value_id = ?`
+	args := []any{labelerID, valueID}
 
 	if query.ActiveOnly {
 		statement += ` AND active_until_sec IS NOT NULL

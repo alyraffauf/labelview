@@ -69,16 +69,20 @@ func main() {
 		"SQLite page cache size in MiB")
 	flag.IntVar(&config.SQLiteReadConns, "sqlite-read-conns", envInt("LABELVIEW_SQLITE_READ_CONNS", store.DefaultReadConns),
 		"concurrent read-only SQLite WAL connections for file-backed databases")
-	var storeRawCBOR, storeSignatures bool
+	var storeRawCBOR, storeSignatures, storeQuarantineRaw bool
 	flag.BoolVar(&storeRawCBOR, "store-raw-cbor", envBool("LABELVIEW_STORE_RAW_CBOR", true),
 		"store verbatim label CBOR bytes in label_events.raw_cbor")
 	flag.BoolVar(&storeSignatures, "store-signatures", envBool("LABELVIEW_STORE_SIGNATURES", true),
 		"store label cryptographic signatures in label_events.signature")
+	flag.BoolVar(&storeQuarantineRaw, "store-quarantine-raw", envBool("LABELVIEW_STORE_QUARANTINE_RAW", true),
+		"store raw CBOR payloads in quarantined_frames.raw")
+	vacuumDB := flag.Bool("vacuum", false, "enable incremental auto_vacuum, run VACUUM on the database, and exit")
 	reindexRecords := flag.Bool("reindex-records", false, "requeue all indexed record metadata in the selected database and exit")
 	reindexRepo := flag.String("reindex-repo", "", "requeue record metadata for this repository DID and exit")
 	flag.Parse()
 	config.OmitRawCBOR = !storeRawCBOR
 	config.OmitSignatures = !storeSignatures
+	config.OmitQuarantineRaw = !storeQuarantineRaw
 	if *reindexRepo != "" {
 		if _, err := syntax.ParseDID(*reindexRepo); err != nil {
 			slog.Error("invalid reindex repo DID", "error", err)
@@ -89,6 +93,26 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *vacuumDB {
+		db, err := store.OpenWithOptions(ctx, config.DatabasePath, store.Options{
+			CacheSizeMB:        config.SQLiteCacheMB,
+			ReadConns:          1,
+			StoreRawCBOR:       storeRawCBOR,
+			StoreSignatures:    storeSignatures,
+			StoreQuarantineRaw: storeQuarantineRaw,
+		})
+		if err == nil {
+			err = db.Vacuum(ctx)
+			err = errors.Join(err, db.Close())
+			if err == nil {
+				slog.Info("database vacuum complete", "database", config.DatabasePath)
+				return
+			}
+		}
+		slog.Error("vacuum database", "error", err)
+		os.Exit(1)
+	}
 
 	if *reindexRecords || *reindexRepo != "" {
 		db, err := store.Open(ctx, config.DatabasePath)

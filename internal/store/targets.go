@@ -153,7 +153,7 @@ const activeAccountTargetQuery = `WITH states AS NOT MATERIALIZED (
 			WHERE e.id = account_label_state.profile_event_id AND r.deleted = 0
 			  AND (e.subject_cid = '' OR r.cid = e.subject_cid)
 		) AS profile_active
-	FROM account_label_state WHERE labeler_id = ?1 AND value = ?2
+	FROM account_label_state WHERE labeler_id = ?1 AND value_id = ?2
 )
 SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
 	SELECT account_did, did_sec AS latest_sec, did_nsec AS latest_nsec, did_sub AS latest_sub, id
@@ -173,8 +173,12 @@ func (s *Store) listActiveAccountTargets(
 	before TargetPosition,
 	limit int,
 ) ([]targetCandidate, error) {
+	valueID, found, err := s.lookupValueID(ctx, value)
+	if err != nil || !found {
+		return nil, err
+	}
 	stmt := activeAccountTargetQuery
-	args := []any{issuer, value, nowSec, nowNsec}
+	args := []any{issuer, valueID, nowSec, nowNsec}
 	if before.ID > 0 {
 		if before.Kind == TargetKindAccount {
 			stmt += " AND (latest_sec, latest_nsec, latest_sub, id) < (?, ?, ?, ?)"

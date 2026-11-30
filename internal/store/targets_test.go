@@ -312,7 +312,7 @@ func TestListActiveTargetsQueryPlan(t *testing.T) {
 
 	checkPlan("accounts_branch", activeAccountTargetQuery+
 		" ORDER BY latest_sec DESC, latest_nsec DESC, latest_sub DESC, id DESC LIMIT 51",
-		[]string{"account_label_did_applications", "account_label_profile_applications"}, 1, "spam", 1000, 0)
+		[]string{"account_label_did_applications", "account_label_profile_applications"}, 1, int64(1), 1000, 0)
 
 	checkPlan("records_branch", `
 		SELECT e.subject_uri, e.subject_cid, e.created_sec, e.created_nsec, e.created_sub, e.id

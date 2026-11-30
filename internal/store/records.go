@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 )
@@ -104,37 +105,54 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 	if query.Limit < 1 || query.Limit > 200 {
 		return nil, nil, ErrInvalidLimit
 	}
-	statement := `SELECT id, uri, repo, collection, cid, created_at, latest_label_at, sort_key, deleted
-		FROM labeled_records
-		WHERE repo = ?`
+	statement := `SELECT
+			r.id, r.uri, r.repo, c.nsid, r.cid,
+			r.created_sec, r.created_nsec, r.created_sub,
+			r.latest_sec, r.latest_nsec, r.latest_sub,
+			r.sort_sec, r.sort_nsec, r.sort_sub,
+			r.deleted
+		FROM labeled_records r
+		JOIN record_collections c ON c.id = r.collection_id
+		WHERE r.repo = ?`
 	args := []any{query.DID}
 	if query.Collection != "" {
-		statement += " AND collection = ?"
-		args = append(args, query.Collection)
+		collectionID, found, err := s.lookupCollectionID(ctx, query.Collection)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found {
+			return []IndexedRecord{}, nil, nil
+		}
+		statement += " AND r.collection_id = ?"
+		args = append(args, collectionID)
 	}
 	if !query.IncludeDeleted {
-		statement += " AND deleted = 0"
+		statement += " AND r.deleted = 0"
 	}
 	// When the live CID is known (and not deleted), require at least one label
 	// targeting either the record URI generically or the live CID specifically.
 	// Unresolved records (cid = '') remain visible immediately with zero lag.
 	statement += ` AND (
-		deleted = 1
-		OR cid = ''
+		r.deleted = 1
+		OR r.cid = ''
 		OR EXISTS (SELECT 1 FROM label_events
-			WHERE subject_uri = labeled_records.uri AND subject_cid IN ('', labeled_records.cid))
+			WHERE subject_uri = r.uri AND subject_cid IN ('', r.cid))
 	)`
 	if query.Before.ID > 0 {
+		sec, nsec, sub, ok := parseCreationKey(query.Before.SortKey)
+		if !ok {
+			return nil, nil, ErrInvalidCursor
+		}
 		cmp := "<"
 		if query.Reverse {
 			cmp = ">"
 		}
-		statement += " AND (sort_key, id) " + cmp + " (?, ?)"
-		args = append(args, NormalizeCreationKey(query.Before.SortKey), query.Before.ID)
+		statement += " AND (r.sort_sec, r.sort_nsec, r.sort_sub, r.id) " + cmp + " (?, ?, ?, ?)"
+		args = append(args, sec, nsec, sub, query.Before.ID)
 	}
-	order := " ORDER BY sort_key DESC, id DESC LIMIT ?"
+	order := " ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT ?"
 	if query.Reverse {
-		order = " ORDER BY sort_key ASC, id ASC LIMIT ?"
+		order = " ORDER BY r.sort_sec ASC, r.sort_nsec ASC, r.sort_sub ASC, r.id ASC LIMIT ?"
 	}
 	rows, err := s.readDB.QueryContext(ctx, statement+order, append(args, query.Limit+1)...)
 	if err != nil {
@@ -148,15 +166,32 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 			last := records[query.Limit-1]
 			return records, &RecordPosition{SortKey: last.SortKey, ID: last.ID}, nil
 		}
-		var rec IndexedRecord
-		var deletedInt int
-		if err := rows.Scan(&rec.ID, &rec.URI, &rec.DID, &rec.Collection, &rec.CID,
-			&rec.CreatedAt, &rec.LatestLabelAt, &rec.SortKey, &deletedInt); err != nil {
+		var (
+			rec                   IndexedRecord
+			createdSec            sql.NullInt64
+			createdNsec           int64
+			createdSub            string
+			latestSec, latestNsec int64
+			latestSub             string
+			sortSec, sortNsec     int64
+			sortSub               string
+			deletedInt            int
+		)
+		if err := rows.Scan(
+			&rec.ID, &rec.URI, &rec.DID, &rec.Collection, &rec.CID,
+			&createdSec, &createdNsec, &createdSub,
+			&latestSec, &latestNsec, &latestSub,
+			&sortSec, &sortNsec, &sortSub,
+			&deletedInt,
+		); err != nil {
 			return nil, nil, err
 		}
 		_, _, rec.Rkey, _ = ParseRecordURI(rec.URI)
-		rec.CreatedAt = formatRFC3339UTC(rec.CreatedAt)
-		rec.LatestLabelAt = formatRFC3339UTC(rec.LatestLabelAt)
+		if createdSec.Valid {
+			rec.CreatedAt = formatRFC3339UTC(formatCreationKey(createdSec.Int64, createdNsec, createdSub))
+		}
+		rec.LatestLabelAt = formatRFC3339UTC(formatCreationKey(latestSec, latestNsec, latestSub))
+		rec.SortKey = formatCreationKey(sortSec, sortNsec, sortSub)
 		rec.Deleted = deletedInt != 0
 		records = append(records, rec)
 	}
@@ -166,20 +201,21 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 // ListRepoCollections returns per-collection counts of labeled records for one
 // repo DID, ordered by collection NSID.
 func (s *Store) ListRepoCollections(ctx context.Context, did string, includeDeleted bool) ([]CollectionCount, error) {
-	statement := `SELECT collection, count(*)
-		FROM labeled_records
-		WHERE repo = ?`
+	statement := `SELECT c.nsid, count(*)
+		FROM labeled_records r
+		JOIN record_collections c ON c.id = r.collection_id
+		WHERE r.repo = ?`
 	if !includeDeleted {
-		statement += " AND deleted = 0"
+		statement += " AND r.deleted = 0"
 	}
 	statement += ` AND (
-		deleted = 1
-		OR cid = ''
+		r.deleted = 1
+		OR r.cid = ''
 		OR EXISTS (SELECT 1 FROM label_events
-			WHERE subject_uri = labeled_records.uri AND subject_cid IN ('', labeled_records.cid))
+			WHERE subject_uri = r.uri AND subject_cid IN ('', r.cid))
 	)
-		GROUP BY collection
-		ORDER BY collection`
+		GROUP BY c.nsid
+		ORDER BY c.nsid`
 	rows, err := s.readDB.QueryContext(ctx, statement, did)
 	if err != nil {
 		return nil, err
@@ -223,7 +259,7 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 	if len(results) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
@@ -243,20 +279,44 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 				return err
 			}
 		case RecordLookupLive:
-			createdAt := NormalizeCreationKey(r.CreatedAt)
-			sortKey := NormalizeCreationKey(r.SortKey)
+			var createdSecArg any
+			var createdNsec int64
+			var createdSub string
+			if sec, nsec, sub, ok := parseCreationKey(r.CreatedAt); ok {
+				createdSecArg = sec
+				createdNsec = nsec
+				createdSub = sub
+			}
+			sortKey := r.SortKey
 			if sortKey == "" {
-				sortKey = createdAt
+				sortKey = r.CreatedAt
+			}
+			var sortSecArg any
+			var sortNsec int64
+			var sortSub string
+			if sec, nsec, sub, ok := parseCreationKey(sortKey); ok {
+				sortSecArg = sec
+				sortNsec = nsec
+				sortSub = sub
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE labeled_records
 				SET cid = ?,
-					created_at = ?,
-					sort_key = CASE WHEN ? != '' THEN ? ELSE latest_label_at END,
+					created_sec = ?,
+					created_nsec = ?,
+					created_sub = ?,
+					sort_sec = coalesce(?, latest_sec),
+					sort_nsec = CASE WHEN ? IS NOT NULL THEN ? ELSE latest_nsec END,
+					sort_sub = CASE WHEN ? IS NOT NULL THEN ? ELSE latest_sub END,
 					deleted = 0,
 					next_lookup = ?
 				WHERE uri = ?`,
-				r.CID, createdAt, sortKey, sortKey, r.Next.Unix(), r.URI); err != nil {
+				r.CID,
+				createdSecArg, createdNsec, createdSub,
+				sortSecArg,
+				sortSecArg, sortNsec,
+				sortSecArg, sortSub,
+				r.Next.Unix(), r.URI); err != nil {
 				return err
 			}
 		}
