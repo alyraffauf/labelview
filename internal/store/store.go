@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -440,12 +441,17 @@ func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, er
 	}
 
 	if !opts.StoreQuarantineRaw {
-		if _, err := db.ExecContext(ctx, `UPDATE quarantined_frames SET raw = X'' WHERE length(raw) > 0`); err != nil {
+		started := time.Now()
+		res, err := db.ExecContext(ctx, `UPDATE quarantined_frames SET raw = X'' WHERE length(raw) > 0`)
+		if err != nil {
 			if readDB != db {
 				readDB.Close()
 			}
 			db.Close()
 			return nil, fmt.Errorf("prune quarantined frame payloads: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			slog.Info("pruned quarantined frame payloads", "rows", n, "duration", time.Since(started).Round(time.Millisecond))
 		}
 	}
 
@@ -505,8 +511,27 @@ func migrate(ctx context.Context, db *sql.DB, path string, cacheSizeMB int) erro
 	if err != nil {
 		return fmt.Errorf("create migration provider: %w", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("migrate SQLite database: %w", err)
+	fileBacked := isFileBackedPath(path)
+	for {
+		res, err := provider.UpByOne(ctx)
+		if errors.Is(err, goose.ErrNoNextVersion) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("migrate SQLite database: %w", err)
+		}
+		if res != nil && res.Source != nil {
+			if fileBacked {
+				slog.Info("applied sqlite migration",
+					"version", res.Source.Version,
+					"path", res.Source.Path,
+					"duration", res.Duration.Round(time.Millisecond),
+				)
+				if _, cpErr := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); cpErr != nil {
+					slog.Warn("wal checkpoint after migration failed", "version", res.Source.Version, "error", cpErr)
+				}
+			}
+		}
 	}
 	return nil
 }
