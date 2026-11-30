@@ -99,7 +99,7 @@ func (frame *Service) raw() []byte {
 }
 
 const (
-	relayBatchMaxFrames = 250
+	relayBatchMaxFrames = 1000
 	relayBatchMaxEvents = 2000
 )
 
@@ -128,7 +128,7 @@ func (client *Client) subscribe(ctx context.Context, cursor int64, floor int64, 
 		err  error
 	}
 	streamCtx, cancelStream := context.WithCancel(ctx)
-	incoming := make(chan relayRead, 512)
+	incoming := make(chan relayRead, 2048)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -336,7 +336,7 @@ func (client *Client) subscribe(ctx context.Context, cursor int64, floor int64, 
 		}
 		firstRun, retentionExpired = false, false
 
-		if labelsFrame, ok := frame.(*Labels); ok && supportsBatch && labelsFrame.RejectReason == "" {
+		if labelsFrame, ok := frame.(*Labels); ok && supportsBatch {
 			pending = append(pending, pendingEntry{labels: *labelsFrame, gaps: gaps})
 			pendingEvents += len(labelsFrame.Labels)
 			if len(pending) >= relayBatchMaxFrames || pendingEvents >= relayBatchMaxEvents {

@@ -502,3 +502,108 @@ func TestUpgradeFromMigration11To12(t *testing.T) {
 		t.Fatalf("upgraded targets = %+v, %v", targets, err)
 	}
 }
+
+func TestApplyFramesMixedQuarantineAndRelayPriority(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "batch_quarantine.db")
+	db, err := OpenWithOptions(ctx, dbPath, Options{
+		StoreRawCBOR:       false,
+		StoreSignatures:    false,
+		StoreQuarantineRaw: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	base := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	if err := db.ApplyFrames(ctx, []Frame{
+		{
+			Sequence: 1, ReceivedAt: base,
+			Events: []Event{{
+				UpstreamSequence: 1, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
+				SubjectURI: "did:plc:acct1", Value: "spam", CreatedAt: base,
+			}},
+		},
+		{
+			Sequence: 2, ReceivedAt: base,
+			Quarantine: &Quarantine{
+				Sequence: 2, Reason: "LabelSrcMismatch", Raw: []byte("ignored"), ReceivedAt: base,
+			},
+			Gaps: []Gap{{FromSequence: 1, ToSequence: 2, Reason: "test", DetectedAt: base}},
+		},
+		{
+			Sequence: 3, ReceivedAt: base,
+			Quarantine: &Quarantine{
+				Sequence: 3, Reason: "LabelSrcMismatch", Raw: []byte("ignored2"), ReceivedAt: base,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := db.State(ctx)
+	if err != nil || st.Cursor != 3 || st.QuarantineCount != 2 || st.GapCount != 1 {
+		t.Fatalf("unexpected state after mixed batch: %+v, %v", st, err)
+	}
+	qframes, err := db.ListQuarantinedFrames(ctx)
+	if err != nil || len(qframes) != 2 || len(qframes[0].Raw) != 0 || len(qframes[1].Raw) != 0 {
+		t.Fatalf("unexpected quarantined frames: %+v, %v", qframes, err)
+	}
+
+	// Verify strict relay writer priority: while one background transaction holds
+	// the writer slot and another background writer waits, a relay writer must
+	// acquire the slot ahead of the waiting background writer.
+	bgTx, bgDone, err := db.beginBackgroundWrite(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := make(chan string, 2)
+	bgWaiting := make(chan struct{})
+	go func() {
+		close(bgWaiting)
+		tx, done, err := db.beginBackgroundWrite(ctx)
+		if err != nil {
+			t.Errorf("waiting bg write: %v", err)
+			return
+		}
+		order <- "bg"
+		tx.Rollback()
+		done()
+	}()
+	<-bgWaiting
+	time.Sleep(15 * time.Millisecond)
+
+	relayDoneCh := make(chan struct{})
+	go func() {
+		defer close(relayDoneCh)
+		tx, done, err := db.beginRelayWrite(ctx)
+		if err != nil {
+			t.Errorf("relay write: %v", err)
+			return
+		}
+		order <- "relay"
+		tx.Rollback()
+		done()
+	}()
+	// Wait until relayWriters > 0 is registered before releasing bgTx.
+	for {
+		db.writeGateMu.Lock()
+		waiting := db.relayWriters
+		db.writeGateMu.Unlock()
+		if waiting > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	bgTx.Rollback()
+	bgDone()
+	<-relayDoneCh
+
+	first := <-order
+	second := <-order
+	if first != "relay" || second != "bg" {
+		t.Fatalf("writer acquisition order = [%s, %s], want [relay, bg]", first, second)
+	}
+}

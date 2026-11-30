@@ -23,6 +23,9 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 		if frame.Sequence <= 0 {
 			return errors.New("relay frame sequence must be positive")
 		}
+		if frame.Quarantine != nil && frame.Quarantine.Reason == "" {
+			return errors.New("quarantined frame requires a reason")
+		}
 	}
 
 	tx, done, err := s.beginRelayWrite(ctx)
@@ -33,6 +36,7 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 	defer tx.Rollback()
 
 	var insertStmt *sql.Stmt
+	var quarantineStmt *sql.Stmt
 	pendingLabelers := make(map[string]int64)
 	for _, frame := range frames {
 		// Claim the sequence before writing frame contents. A failed write rolls back the cursor too.
@@ -48,6 +52,37 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 			return err
 		}
 		if affected == 0 {
+			continue
+		}
+
+		if frame.Quarantine != nil {
+			if quarantineStmt == nil {
+				quarantineStmt, err = tx.PrepareContext(ctx, `
+					INSERT INTO quarantined_frames (sequence, reason, raw, received_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT (sequence) DO NOTHING`)
+				if err != nil {
+					return fmt.Errorf("prepare quarantine insert: %w", err)
+				}
+				defer quarantineStmt.Close()
+			}
+			raw := frame.Quarantine.Raw
+			if !s.storeQuarantineRaw {
+				raw = []byte{}
+			}
+			receivedAt := frame.Quarantine.ReceivedAt
+			if receivedAt.IsZero() {
+				receivedAt = frame.ReceivedAt
+			}
+			if _, err := quarantineStmt.ExecContext(ctx,
+				frame.Sequence, frame.Quarantine.Reason, raw, encodeTime(receivedAt)); err != nil {
+				return fmt.Errorf("record quarantined frame %d: %w", frame.Sequence, err)
+			}
+			for _, gap := range frame.Gaps {
+				if err := insertGap(ctx, tx, gap); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 

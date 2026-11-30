@@ -10,10 +10,11 @@ import (
 )
 
 func (s *Store) UpsertLabelers(ctx context.Context, labelers []Labeler) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 	if err := upsertLabelers(ctx, tx, labelers, false); err != nil {
 		return err
@@ -28,10 +29,11 @@ func (s *Store) UpsertLabelers(ctx context.Context, labelers []Labeler) error {
 // is kept and the raw entry is recorded for audit — so the valid part of the
 // snapshot still applies.
 func (s *Store) ReplaceRegistry(ctx context.Context, labelers []Labeler, invalid []InvalidRegistryEntry) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 
 	listed := make(map[string]bool, len(labelers))

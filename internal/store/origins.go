@@ -12,10 +12,11 @@ import (
 // discovery provenance; existing rows only refresh the registry's endpoint
 // hint unless a verified DID-document endpoint has been resolved for them.
 func (s *Store) UpsertOrigins(ctx context.Context, origins []Origin) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 	now := encodeTime(time.Now())
 	for _, origin := range origins {
@@ -45,10 +46,11 @@ func (s *Store) UpsertOrigins(ctx context.Context, origins []Origin) error {
 // UpsertDeclaredOrigins records backfill origins discovered from service
 // declaration events. Existing rows keep whatever the registry reported.
 func (s *Store) UpsertDeclaredOrigins(ctx context.Context, dids []string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 	now := encodeTime(time.Now())
 	for _, did := range dids {
@@ -96,10 +98,11 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 		}
 	}
 
-	tx, err := s.beginBackgroundWrite(ctx)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
+	defer done()
 	defer tx.Rollback()
 
 	var cursor int64
@@ -244,10 +247,11 @@ func (s *Store) MarkOriginResult(ctx context.Context, did string, outcome Origin
 	if did == "" {
 		return errors.New("origin DID is required")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 	now := encodeTime(time.Now())
 	if outcome.ResolvedEndpoint != "" {

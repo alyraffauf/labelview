@@ -259,10 +259,11 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 	if len(results) == 0 {
 		return nil
 	}
-	tx, err := s.beginBackgroundWrite(ctx)
+	tx, done, err := s.beginBackgroundWrite(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	defer tx.Rollback()
 	for _, r := range results {
 		switch r.Status {

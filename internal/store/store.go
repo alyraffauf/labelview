@@ -78,6 +78,7 @@ type Store struct {
 	collectionIDs      map[string]int64
 	writeGateMu        sync.Mutex
 	writeGateCond      *sync.Cond
+	writerBusy         bool
 	relayWriters       int
 }
 
@@ -160,6 +161,10 @@ type Frame struct {
 	Events     []Event
 	Labelers   []Labeler
 	Service    *Service
+	// Quarantine, when non-nil, records this frame in quarantined_frames
+	// instead of applying Events or Service while still claiming Sequence
+	// and recording Gaps atomically inside ApplyFrames.
+	Quarantine *Quarantine
 	Gaps       []Gap
 }
 
@@ -630,19 +635,38 @@ func (s *Store) lookupCollectionID(ctx context.Context, nsid string) (int64, boo
 	return id, true, nil
 }
 
-// beginRelayWrite reserves priority for a live relay write transaction so
-// background backfill and record-enrichment writers yield until the relay
-// commit finishes.
+// beginRelayWrite acquires the single SQLite writer slot with strict priority
+// over background backfill and record-enrichment writers. Only one writer ever
+// enters database/sql at a time so background goroutines cannot pile up in
+// database/sql's FIFO pool queue ahead of the live relay.
 func (s *Store) beginRelayWrite(ctx context.Context) (*sql.Tx, func(), error) {
 	s.writeGateMu.Lock()
 	s.relayWriters++
+	if s.writerBusy {
+		stop := context.AfterFunc(ctx, func() {
+			s.writeGateMu.Lock()
+			s.writeGateCond.Broadcast()
+			s.writeGateMu.Unlock()
+		})
+		for s.writerBusy && ctx.Err() == nil {
+			s.writeGateCond.Wait()
+		}
+		stop()
+	}
+	if ctx.Err() != nil {
+		s.relayWriters--
+		s.writeGateCond.Broadcast()
+		s.writeGateMu.Unlock()
+		return nil, nil, ctx.Err()
+	}
+	s.writerBusy = true
 	s.writeGateMu.Unlock()
+
 	done := func() {
 		s.writeGateMu.Lock()
+		s.writerBusy = false
 		s.relayWriters--
-		if s.relayWriters == 0 {
-			s.writeGateCond.Broadcast()
-		}
+		s.writeGateCond.Broadcast()
 		s.writeGateMu.Unlock()
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -653,26 +677,40 @@ func (s *Store) beginRelayWrite(ctx context.Context) (*sql.Tx, func(), error) {
 	return tx, done, nil
 }
 
-// beginBackgroundWrite waits while any live relay write is active or queued,
-// then opens a SQLite write transaction for backfill or record enrichment.
-func (s *Store) beginBackgroundWrite(ctx context.Context) (*sql.Tx, error) {
+// beginBackgroundWrite acquires the single SQLite writer slot only when idle
+// and no live relay write is waiting or active.
+func (s *Store) beginBackgroundWrite(ctx context.Context) (*sql.Tx, func(), error) {
 	s.writeGateMu.Lock()
-	if s.relayWriters > 0 {
+	if s.writerBusy || s.relayWriters > 0 {
 		stop := context.AfterFunc(ctx, func() {
 			s.writeGateMu.Lock()
 			s.writeGateCond.Broadcast()
 			s.writeGateMu.Unlock()
 		})
-		for s.relayWriters > 0 && ctx.Err() == nil {
+		for (s.writerBusy || s.relayWriters > 0) && ctx.Err() == nil {
 			s.writeGateCond.Wait()
 		}
 		stop()
 	}
-	s.writeGateMu.Unlock()
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		s.writeGateMu.Unlock()
+		return nil, nil, ctx.Err()
 	}
-	return s.db.BeginTx(ctx, nil)
+	s.writerBusy = true
+	s.writeGateMu.Unlock()
+
+	done := func() {
+		s.writeGateMu.Lock()
+		s.writerBusy = false
+		s.writeGateCond.Broadcast()
+		s.writeGateMu.Unlock()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	return tx, done, nil
 }
 
 // Vacuum enables incremental auto_vacuum and compacts the database file,

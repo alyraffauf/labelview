@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -56,23 +57,51 @@ func (s sink) ApplyLabels(ctx context.Context, batch relay.Labels) error {
 }
 
 // ApplyLabelsBatch converts and applies multiple consecutive relay label
-// frames in a single SQLite transaction. Any deterministic validation error
-// returns *relay.RejectedFrame without touching the store so the caller can
-// fall back to per-frame quarantine isolation.
+// frames in a single SQLite transaction. Deterministically invalid frames are
+// quarantined inline within the same transaction so bursts of malformed frames
+// never fall back to per-frame commits.
 func (s sink) ApplyLabelsBatch(ctx context.Context, batches []relay.Labels) error {
 	if len(batches) == 0 {
 		return nil
 	}
 	now := time.Now()
 	frames := make([]store.Frame, len(batches))
+	var quarantinedCount int
+	var lastQuarantineSeq int64
+	var lastQuarantineReason string
 	for i, batch := range batches {
 		frame, err := convertLabelBatch(batch, now)
 		if err != nil {
+			var rejected *relay.RejectedFrame
+			if errors.As(err, &rejected) {
+				frames[i] = store.Frame{
+					Sequence:   batch.Seq,
+					ReceivedAt: now,
+					Gaps:       storageGaps(batch.Gaps),
+					Quarantine: &store.Quarantine{
+						Sequence:   batch.Seq,
+						Reason:     rejected.Reason,
+						Raw:        batch.Raw,
+						ReceivedAt: now,
+					},
+				}
+				quarantinedCount++
+				lastQuarantineSeq = batch.Seq
+				lastQuarantineReason = rejected.Reason
+				continue
+			}
 			return err
 		}
 		frames[i] = frame
 	}
-	return s.store.ApplyFrames(ctx, frames)
+	if err := s.store.ApplyFrames(ctx, frames); err != nil {
+		return err
+	}
+	if quarantinedCount > 0 && s.logger != nil {
+		s.logger.WarnContext(ctx, "quarantined malformed relay frames",
+			"count", quarantinedCount, "last_seq", lastQuarantineSeq, "last_reason", lastQuarantineReason)
+	}
+	return nil
 }
 
 func convertLabelBatch(batch relay.Labels, receivedAt time.Time) (store.Frame, error) {
