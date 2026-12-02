@@ -86,11 +86,15 @@ type Config struct {
 }
 
 type Engine struct {
-	store    *store.Store
-	config   Config
-	logger   *slog.Logger
-	guarded  *http.Client
-	resolver *http.Client
+	store     *store.Store
+	config    Config
+	logger    *slog.Logger
+	guarded   *http.Client
+	resolver  *http.Client
+	now       func() time.Time
+	gapQueue  chan upstreamGap
+	gapMu     sync.Mutex
+	gapSparse map[string]sparseBackoff
 }
 
 func New(config Config, db *store.Store) (*Engine, error) {
@@ -157,6 +161,9 @@ func New(config Config, db *store.Store) (*Engine, error) {
 			}
 			return nil
 		}},
+		now:       time.Now,
+		gapQueue:  make(chan upstreamGap, gapQueueCapacity),
+		gapSparse: make(map[string]sparseBackoff),
 	}, nil
 }
 
@@ -216,6 +223,13 @@ func (engine *Engine) Run(ctx context.Context) error {
 	state := &engineState{visiting: map[string]bool{}, backoff: map[string]time.Time{}}
 	tick := scheduleTick(engine.config.RevisitInterval)
 	var wg sync.WaitGroup
+	for range gapRepairWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			engine.runGapWorker(ctx)
+		}()
+	}
 	for ctx.Err() == nil {
 		engine.dispatch(ctx, slots, slotFreed, state, &wg)
 		waitOrWake(ctx, tick, slotFreed)

@@ -607,3 +607,58 @@ func TestApplyFramesMixedQuarantineAndRelayPriority(t *testing.T) {
 		t.Fatalf("writer acquisition order = [%s, %s], want [relay, bg]", first, second)
 	}
 }
+
+func TestApplyOriginGapFramesPreservesCursor(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, filepath.Join(t.TempDir(), "gap.db"))
+
+	base := time.Date(2026, 12, 2, 5, 44, 0, 0, time.UTC)
+	if err := db.UpsertOrigins(ctx, []Origin{{DID: "did:plc:lbl1", Endpoint: "https://lbl.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.ApplyOriginFrames(ctx, []OriginFrame{{
+		DID: "did:plc:lbl1", Seq: 5, ReceivedAt: base,
+		Events: []Event{{
+			UpstreamSequence: 5, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
+			SubjectURI: "did:plc:acct0", Value: "spam", CreatedAt: base,
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repair a far-ahead upstream gap at seq 47118935.
+	gapFrame := OriginFrame{
+		DID: "did:plc:lbl1", Seq: 47118935, ReceivedAt: base,
+		Events: []Event{{
+			UpstreamSequence: 47118935, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
+			SubjectURI: "did:plc:acct1", Value: "!takedown", CreatedAt: base,
+		}},
+	}
+	applied, duplicated, err := db.ApplyOriginGapFrames(ctx, []OriginFrame{gapFrame})
+	if err != nil || applied != 1 || duplicated != 0 {
+		t.Fatalf("first ApplyOriginGapFrames = (%d, %d, %v), want (1, 0, nil)", applied, duplicated, err)
+	}
+	// Re-applying is idempotent and counted as duplicate.
+	applied, duplicated, err = db.ApplyOriginGapFrames(ctx, []OriginFrame{gapFrame})
+	if err != nil || applied != 0 || duplicated != 1 {
+		t.Fatalf("second ApplyOriginGapFrames = (%d, %d, %v), want (0, 1, nil)", applied, duplicated, err)
+	}
+
+	// Sequential backfill cursor, earliest_seq, and latest_seq must stay at 5.
+	origin, found, err := db.GetOrigin(ctx, "did:plc:lbl1")
+	if err != nil || !found {
+		t.Fatalf("GetOrigin = (%+v, %v, %v)", origin, found, err)
+	}
+	if origin.Cursor != 5 || origin.EarliestSeq == nil || *origin.EarliestSeq != 5 ||
+		origin.LatestSeq == nil || *origin.LatestSeq != 5 {
+		t.Fatalf("gap repair mutated backfill cursor/range: %+v", origin)
+	}
+	if origin.LabelsApplied != 2 || origin.LabelsDuplicated != 1 {
+		t.Fatalf("unexpected origin counters: applied=%d duplicated=%d", origin.LabelsApplied, origin.LabelsDuplicated)
+	}
+
+	page, err := db.ListEvents(ctx, EventQuery{Subject: "did:plc:acct1", Limit: 10})
+	if err != nil || len(page.Events) != 1 || page.Events[0].Value != "!takedown" || page.Events[0].UpstreamSequence != 47118935 {
+		t.Fatalf("recovered event not queryable: %+v, %v", page.Events, err)
+	}
+}

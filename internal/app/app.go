@@ -150,19 +150,8 @@ func Run(ctx context.Context, config Config) error {
 		}
 		return err
 	}
-	relaySink := sink{store: db, collections: collections, logger: logger}
-	client, err := relay.New(relay.Config{
-		URL:             config.RelayURL,
-		BootstrapEvents: config.BootstrapEvents,
-		Logger:          logger,
-	}, relaySink)
-	if err != nil {
-		if closeErr := db.Close(); closeErr != nil {
-			logger.WarnContext(ctx, "close database after failed setup", "error", closeErr)
-		}
-		return err
-	}
 	var backfillEngine *origin.Engine
+	var gapRepair gapEnqueuer
 	if config.BackfillEnabled {
 		backfillEngine, err = origin.New(origin.Config{
 			Workers:         config.BackfillWorkers,
@@ -180,6 +169,25 @@ func Run(ctx context.Context, config Config) error {
 			}
 			return fmt.Errorf("configure origin backfill: %w", err)
 		}
+		gapRepair = backfillEngine
+	}
+	relaySink := sink{
+		store:       db,
+		collections: collections,
+		logger:      logger,
+		upstream:    newUpstreamTracker(),
+		gapRepair:   gapRepair,
+	}
+	client, err := relay.New(relay.Config{
+		URL:             config.RelayURL,
+		BootstrapEvents: config.BootstrapEvents,
+		Logger:          logger,
+	}, relaySink)
+	if err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			logger.WarnContext(ctx, "close database after failed setup", "error", closeErr)
+		}
+		return err
 	}
 	// Bind the database to the relay identity before consuming so sequence
 	// numbers from another relay can never resume this cursor.

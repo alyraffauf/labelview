@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -15,6 +16,32 @@ import (
 	"labelview/internal/relay"
 	"labelview/internal/store"
 )
+
+type gapEnqueuer interface {
+	EnqueueUpstreamGap(did string, afterSeq, beforeSeq int64)
+}
+
+// upstreamTracker remembers the highest relay-delivered upstream sequence seen
+// per labeler DID during this process lifetime so skipped upstream sequences
+// can be repaired directly from the labeler's own stream.
+type upstreamTracker struct {
+	mu   sync.Mutex
+	last map[string]int64
+}
+
+func newUpstreamTracker() *upstreamTracker {
+	return &upstreamTracker{last: make(map[string]int64)}
+}
+
+func (t *upstreamTracker) observe(did string, upstreamSeq int64) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prev := t.last[did]
+	if upstreamSeq > prev {
+		t.last[did] = upstreamSeq
+	}
+	return prev
+}
 
 // sink adapts the SQLite store to the relay client's Sink contract. Every
 // Apply method converts one relay frame into a single store frame so the relay
@@ -26,6 +53,18 @@ type sink struct {
 	// origin.
 	collections []string
 	logger      *slog.Logger
+	upstream    *upstreamTracker
+	gapRepair   gapEnqueuer
+}
+
+func (s sink) observeUpstream(did string, upstreamSeq int64) {
+	if did == "" || upstreamSeq <= 0 || s.upstream == nil {
+		return
+	}
+	prev := s.upstream.observe(did, upstreamSeq)
+	if prev > 0 && upstreamSeq > prev+1 && s.gapRepair != nil {
+		s.gapRepair.EnqueueUpstreamGap(did, prev, upstreamSeq)
+	}
 }
 
 // Cursor reports the last applied relay sequence. Zero means no frame has been
@@ -53,7 +92,11 @@ func (s sink) ApplyLabels(ctx context.Context, batch relay.Labels) error {
 	if err != nil {
 		return err
 	}
-	return s.store.ApplyFrame(ctx, frame)
+	if err := s.store.ApplyFrame(ctx, frame); err != nil {
+		return err
+	}
+	s.observeUpstream(batch.Src, batch.UpstreamSeq)
+	return nil
 }
 
 // ApplyLabelsBatch converts and applies multiple consecutive relay label
@@ -96,6 +139,9 @@ func (s sink) ApplyLabelsBatch(ctx context.Context, batches []relay.Labels) erro
 	}
 	if err := s.store.ApplyFrames(ctx, frames); err != nil {
 		return err
+	}
+	for _, batch := range batches {
+		s.observeUpstream(batch.Src, batch.UpstreamSeq)
 	}
 	if quarantinedCount > 0 && s.logger != nil {
 		s.logger.WarnContext(ctx, "quarantined malformed relay frames",
