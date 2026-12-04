@@ -54,6 +54,7 @@ function isBehindHead(o?: OriginStatus | null): boolean {
 function effectiveStatus(o?: OriginStatus | null): string {
   if (!o) return ''
   if (o.status === 'quiet' && isBehindHead(o)) return 'active'
+  if (o.status === 'active' && o.cursor > 0 && o.knownUpstreamSeq && !isBehindHead(o)) return 'quiet'
   return o.status
 }
 
@@ -334,7 +335,12 @@ export function App() {
         return st === 'active' || st === 'pending'
       }).length
     }
-    return (stats()?.originsByStatus.active ?? 0) + (stats()?.originsByStatus.pending ?? 0)
+    const st = stats()
+    if (!st) return 0
+    const active = st.activeOrigins
+      ? st.activeOrigins.filter((o) => effectiveStatus(o) === 'active').length
+      : (st.originsByStatus.active ?? 0)
+    return active + (st.originsByStatus.pending ?? 0)
   })
 
   const filteredOrigins = createMemo(() => {
