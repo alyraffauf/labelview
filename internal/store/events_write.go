@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 )
@@ -35,16 +34,14 @@ func parseAccountTarget(uri string) (did string, isProfile bool, ok bool) {
 
 type labelerValueKey struct {
 	labelerID int64
-	value     string
+	valueID   int64
 }
 
 type labelerValueAgg struct {
-	applied    int64
-	negated    int64
-	firstSec   int64
-	firstNsec  int64
-	latestSec  int64
-	latestNsec int64
+	applied  int64
+	negated  int64
+	firstUS  int64
+	latestUS int64
 }
 
 // eventWriter inserts label events and maintains all derived projections
@@ -110,12 +107,10 @@ func (w *eventWriter) insert(
 	if w.insertEventStmt == nil {
 		stmt, err := w.tx.PrepareContext(ctx, `
 			INSERT INTO label_events (sequence, upstream_sequence, batch_position, labeler_id,
-				subject_uri, subject_cid, value, negated,
-				created_sec, created_nsec, created_sub,
-				expires_sec, expires_nsec,
-				received_sec, received_nsec,
+				subject_uri, subject_cid, value_id, negated,
+				created_us, expires_us, received_us,
 				signature, raw_cbor, via, canonical_hash)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT DO NOTHING`)
 		if err != nil {
 			return false, fmt.Errorf("prepare label event insert: %w", err)
@@ -128,27 +123,22 @@ func (w *eventWriter) insert(
 		receivedAt = fallbackReceivedAt
 	}
 	var expiresAt string
-	var expiresSec any
-	var expiresNsec int64
+	var expiresUS any
 	if event.ExpiresAt != nil {
 		expUTC := event.ExpiresAt.UTC()
 		expiresAt = encodeTime(expUTC)
-		expiresSec = expUTC.Unix()
-		expiresNsec = int64(expUTC.Nanosecond())
+		expiresUS = timeToMicros(expUTC)
 	}
 	createdUTC := event.CreatedAt.UTC()
-	createdSec := createdUTC.Unix()
-	createdNsec := int64(createdUTC.Nanosecond())
+	createdUS := timeToMicros(createdUTC)
 	createdAt := encodeTime(createdUTC)
-	createdSub := extractSubNano(event.CreatedKey)
+	receivedUS := timeToMicros(receivedAt)
 
-	var receivedSec, receivedNsec int64
-	if !receivedAt.IsZero() {
-		recUTC := receivedAt.UTC()
-		receivedSec = recUTC.Unix()
-		receivedNsec = int64(recUTC.Nanosecond())
-	}
 	labelerID, err := w.s.ensureLabelerID(ctx, w.tx, event.LabelerDID, w.pendingLabelers)
+	if err != nil {
+		return false, err
+	}
+	valueID, err := w.s.ensureValueID(ctx, w.tx, event.Value, w.pendingValues)
 	if err != nil {
 		return false, err
 	}
@@ -165,10 +155,8 @@ func (w *eventWriter) insert(
 
 	res, err := w.insertEventStmt.ExecContext(ctx,
 		seq, event.UpstreamSequence, batchPos, labelerID,
-		event.SubjectURI, event.SubjectCID, event.Value, event.Negated,
-		createdSec, createdNsec, createdSub,
-		expiresSec, expiresNsec,
-		receivedSec, receivedNsec,
+		event.SubjectURI, event.SubjectCID, valueID, event.Negated,
+		createdUS, expiresUS, receivedUS,
 		signature, rawCBOR, via, hash)
 	if err != nil {
 		return false, err
@@ -185,44 +173,35 @@ func (w *eventWriter) insert(
 		return false, err
 	}
 
-	w.recordValueDelta(labelerID, event.Value, event.Negated, createdSec, createdNsec)
+	w.recordValueDelta(labelerID, valueID, event.Negated, createdUS)
 
 	if acctDID, isProfile, ok := parseAccountTarget(event.SubjectURI); ok {
-		if err := w.upsertAccountState(ctx, labelerID, event.Value, acctDID, isProfile,
-			createdSec, createdNsec, createdSub,
-			event.UpstreamSequence, batchPos, eventID,
-			event.Negated, expiresSec, expiresNsec); err != nil {
+		if err := w.upsertAccountState(ctx, labelerID, valueID, acctDID, isProfile,
+			createdUS, event.UpstreamSequence, batchPos, eventID,
+			event.Negated, expiresUS); err != nil {
 			return false, err
 		}
 	}
 	if repo, collection, _, ok := ParseRecordURI(event.SubjectURI); ok {
-		if err := w.upsertLabeledRecord(ctx, event.SubjectURI, repo, collection,
-			createdSec, createdNsec, createdSub); err != nil {
+		if err := w.upsertLabeledRecord(ctx, event.SubjectURI, repo, collection, createdUS); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-func (w *eventWriter) recordValueDelta(labelerID int64, value string, negated bool, createdSec, createdNsec int64) {
-	key := labelerValueKey{labelerID: labelerID, value: value}
+func (w *eventWriter) recordValueDelta(labelerID, valueID int64, negated bool, createdUS int64) {
+	key := labelerValueKey{labelerID: labelerID, valueID: valueID}
 	agg := w.valueDeltas[key]
 	if agg == nil {
-		agg = &labelerValueAgg{
-			firstSec:   createdSec,
-			firstNsec:  createdNsec,
-			latestSec:  createdSec,
-			latestNsec: createdNsec,
-		}
+		agg = &labelerValueAgg{firstUS: createdUS, latestUS: createdUS}
 		w.valueDeltas[key] = agg
 	} else {
-		if createdSec < agg.firstSec || (createdSec == agg.firstSec && createdNsec < agg.firstNsec) {
-			agg.firstSec = createdSec
-			agg.firstNsec = createdNsec
+		if createdUS < agg.firstUS {
+			agg.firstUS = createdUS
 		}
-		if createdSec > agg.latestSec || (createdSec == agg.latestSec && createdNsec > agg.latestNsec) {
-			agg.latestSec = createdSec
-			agg.latestNsec = createdNsec
+		if createdUS > agg.latestUS {
+			agg.latestUS = createdUS
 		}
 	}
 	if negated {
@@ -234,30 +213,21 @@ func (w *eventWriter) recordValueDelta(labelerID int64, value string, negated bo
 
 func (w *eventWriter) upsertAccountState(
 	ctx context.Context,
-	labelerID int64,
-	value, accountDID string,
+	labelerID, valueID int64,
+	accountDID string,
 	isProfile bool,
-	createdSec, createdNsec int64,
-	createdSub string,
-	upstreamSeq int64,
+	createdUS, upstreamSeq int64,
 	batchPos int,
 	eventID int64,
 	negated bool,
-	expiresSec any,
-	expiresNsec int64,
+	expiresUS any,
 ) error {
-	valueID, err := w.s.ensureValueID(ctx, w.tx, value, w.pendingValues)
-	if err != nil {
-		return err
-	}
-	var untilSec any
-	var untilNsec int64
+	var untilUS any
 	if !negated {
-		if expiresSec == nil {
-			untilSec = int64(math.MaxInt64)
+		if expiresUS == nil {
+			untilUS = permanentUntilUS
 		} else {
-			untilSec = expiresSec
-			untilNsec = expiresNsec
+			untilUS = expiresUS
 		}
 	}
 
@@ -269,10 +239,10 @@ func (w *eventWriter) upsertAccountState(
 			}
 			w.upsertDIDStateStmt = stmt
 		}
-		_, err = w.upsertDIDStateStmt.ExecContext(ctx,
+		_, err := w.upsertDIDStateStmt.ExecContext(ctx,
 			labelerID, valueID, accountDID,
-			createdSec, createdNsec, createdSub, upstreamSeq, batchPos, eventID, untilSec, untilNsec,
-			createdSec, createdNsec, createdSub, untilSec, untilNsec)
+			createdUS, upstreamSeq, batchPos, eventID, untilUS,
+			createdUS, untilUS)
 		return err
 	}
 
@@ -283,18 +253,17 @@ func (w *eventWriter) upsertAccountState(
 		}
 		w.upsertProfileStateStmt = stmt
 	}
-	_, err = w.upsertProfileStateStmt.ExecContext(ctx,
+	_, err := w.upsertProfileStateStmt.ExecContext(ctx,
 		labelerID, valueID, accountDID,
-		createdSec, createdNsec, createdSub, upstreamSeq, batchPos, eventID, untilSec, untilNsec,
-		createdSec, createdNsec, createdSub, untilSec, untilNsec)
+		createdUS, upstreamSeq, batchPos, eventID, untilUS,
+		createdUS, untilUS)
 	return err
 }
 
 func (w *eventWriter) upsertLabeledRecord(
 	ctx context.Context,
 	uri, repo, collection string,
-	createdSec, createdNsec int64,
-	createdSub string,
+	createdUS int64,
 ) error {
 	collectionID, err := w.s.ensureCollectionID(ctx, w.tx, collection, w.pendingCollections)
 	if err != nil {
@@ -311,11 +280,7 @@ func (w *eventWriter) upsertLabeledRecord(
 	if w.s.isDeactivated(repo) {
 		nextLookup = parkedLookup
 	}
-	_, err = w.upsertRecordStmt.ExecContext(ctx,
-		uri, collectionID,
-		createdSec, createdNsec, createdSub,
-		createdSec, createdNsec, createdSub,
-		nextLookup)
+	_, err = w.upsertRecordStmt.ExecContext(ctx, uri, collectionID, createdUS, createdUS, nextLookup)
 	return err
 }
 
@@ -332,9 +297,8 @@ func (w *eventWriter) flush(ctx context.Context) error {
 	}
 	for key, agg := range w.valueDeltas {
 		if _, err := w.upsertValueStmt.ExecContext(ctx,
-			key.labelerID, key.value, agg.applied, agg.negated,
-			agg.firstSec, agg.firstNsec, agg.latestSec, agg.latestNsec); err != nil {
-			return fmt.Errorf("upsert labeler value %q: %w", key.value, err)
+			key.labelerID, key.valueID, agg.applied, agg.negated, agg.firstUS, agg.latestUS); err != nil {
+			return fmt.Errorf("upsert labeler value %d: %w", key.valueID, err)
 		}
 	}
 	clear(w.valueDeltas)
@@ -344,192 +308,67 @@ func (w *eventWriter) flush(ctx context.Context) error {
 const upsertDIDAccountStateSQL = `
 INSERT INTO account_label_state (
 	labeler_id, value_id, account_did,
-	did_sec, did_nsec, did_sub, did_upstream_seq, did_batch_pos, did_event_id,
-	did_until_sec, did_until_nsec,
-	latest_sec, latest_nsec, latest_sub,
-	active_until_sec, active_until_nsec
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	did_us, did_upstream_seq, did_batch_pos, did_event_id, did_until_us,
+	latest_us, active_until_us
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (labeler_id, value_id, account_did) DO UPDATE SET
-	did_sec = excluded.did_sec,
-	did_nsec = excluded.did_nsec,
-	did_sub = excluded.did_sub,
+	did_us = excluded.did_us,
 	did_upstream_seq = excluded.did_upstream_seq,
 	did_batch_pos = excluded.did_batch_pos,
 	did_event_id = excluded.did_event_id,
-	did_until_sec = excluded.did_until_sec,
-	did_until_nsec = excluded.did_until_nsec,
-	latest_sec = CASE
-		WHEN account_label_state.profile_event_id = 0
-		  OR (excluded.did_sec, excluded.did_nsec, excluded.did_sub)
-		  >= (account_label_state.profile_sec, account_label_state.profile_nsec, account_label_state.profile_sub)
-		THEN excluded.did_sec
-		ELSE account_label_state.profile_sec
+	did_until_us = excluded.did_until_us,
+	latest_us = CASE
+		WHEN account_label_state.profile_event_id = 0 OR excluded.did_us >= account_label_state.profile_us
+		THEN excluded.did_us
+		ELSE account_label_state.profile_us
 	END,
-	latest_nsec = CASE
-		WHEN account_label_state.profile_event_id = 0
-		  OR (excluded.did_sec, excluded.did_nsec, excluded.did_sub)
-		  >= (account_label_state.profile_sec, account_label_state.profile_nsec, account_label_state.profile_sub)
-		THEN excluded.did_nsec
-		ELSE account_label_state.profile_nsec
-	END,
-	latest_sub = CASE
-		WHEN account_label_state.profile_event_id = 0
-		  OR (excluded.did_sec, excluded.did_nsec, excluded.did_sub)
-		  >= (account_label_state.profile_sec, account_label_state.profile_nsec, account_label_state.profile_sub)
-		THEN excluded.did_sub
-		ELSE account_label_state.profile_sub
-	END,
-	active_until_sec = CASE
-		WHEN excluded.did_until_sec IS NULL THEN account_label_state.profile_until_sec
-		WHEN account_label_state.profile_until_sec IS NULL THEN excluded.did_until_sec
-		WHEN (excluded.did_until_sec, excluded.did_until_nsec)
-		  >= (account_label_state.profile_until_sec, account_label_state.profile_until_nsec)
-		THEN excluded.did_until_sec
-		ELSE account_label_state.profile_until_sec
-	END,
-	active_until_nsec = CASE
-		WHEN excluded.did_until_sec IS NULL THEN account_label_state.profile_until_nsec
-		WHEN account_label_state.profile_until_sec IS NULL THEN excluded.did_until_nsec
-		WHEN (excluded.did_until_sec, excluded.did_until_nsec)
-		  >= (account_label_state.profile_until_sec, account_label_state.profile_until_nsec)
-		THEN excluded.did_until_nsec
-		ELSE account_label_state.profile_until_nsec
+	active_until_us = CASE
+		WHEN excluded.did_until_us IS NULL THEN account_label_state.profile_until_us
+		WHEN account_label_state.profile_until_us IS NULL THEN excluded.did_until_us
+		ELSE max(excluded.did_until_us, account_label_state.profile_until_us)
 	END
 WHERE account_label_state.did_event_id = 0
-   OR (excluded.did_sec, excluded.did_nsec, excluded.did_sub, excluded.did_upstream_seq, excluded.did_batch_pos, excluded.did_event_id)
-    > (account_label_state.did_sec, account_label_state.did_nsec, account_label_state.did_sub, account_label_state.did_upstream_seq, account_label_state.did_batch_pos, account_label_state.did_event_id)`
+   OR (excluded.did_us, excluded.did_upstream_seq, excluded.did_batch_pos, excluded.did_event_id)
+    > (account_label_state.did_us, account_label_state.did_upstream_seq, account_label_state.did_batch_pos, account_label_state.did_event_id)`
 
 const upsertProfileAccountStateSQL = `
 INSERT INTO account_label_state (
 	labeler_id, value_id, account_did,
-	profile_sec, profile_nsec, profile_sub, profile_upstream_seq, profile_batch_pos, profile_event_id,
-	profile_until_sec, profile_until_nsec,
-	latest_sec, latest_nsec, latest_sub,
-	active_until_sec, active_until_nsec
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	profile_us, profile_upstream_seq, profile_batch_pos, profile_event_id, profile_until_us,
+	latest_us, active_until_us
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (labeler_id, value_id, account_did) DO UPDATE SET
-	profile_sec = excluded.profile_sec,
-	profile_nsec = excluded.profile_nsec,
-	profile_sub = excluded.profile_sub,
+	profile_us = excluded.profile_us,
 	profile_upstream_seq = excluded.profile_upstream_seq,
 	profile_batch_pos = excluded.profile_batch_pos,
 	profile_event_id = excluded.profile_event_id,
-	profile_until_sec = excluded.profile_until_sec,
-	profile_until_nsec = excluded.profile_until_nsec,
-	latest_sec = CASE
-		WHEN account_label_state.did_event_id = 0
-		  OR (excluded.profile_sec, excluded.profile_nsec, excluded.profile_sub)
-		  >= (account_label_state.did_sec, account_label_state.did_nsec, account_label_state.did_sub)
-		THEN excluded.profile_sec
-		ELSE account_label_state.did_sec
+	profile_until_us = excluded.profile_until_us,
+	latest_us = CASE
+		WHEN account_label_state.did_event_id = 0 OR excluded.profile_us >= account_label_state.did_us
+		THEN excluded.profile_us
+		ELSE account_label_state.did_us
 	END,
-	latest_nsec = CASE
-		WHEN account_label_state.did_event_id = 0
-		  OR (excluded.profile_sec, excluded.profile_nsec, excluded.profile_sub)
-		  >= (account_label_state.did_sec, account_label_state.did_nsec, account_label_state.did_sub)
-		THEN excluded.profile_nsec
-		ELSE account_label_state.did_nsec
-	END,
-	latest_sub = CASE
-		WHEN account_label_state.did_event_id = 0
-		  OR (excluded.profile_sec, excluded.profile_nsec, excluded.profile_sub)
-		  >= (account_label_state.did_sec, account_label_state.did_nsec, account_label_state.did_sub)
-		THEN excluded.profile_sub
-		ELSE account_label_state.did_sub
-	END,
-	active_until_sec = CASE
-		WHEN excluded.profile_until_sec IS NULL THEN account_label_state.did_until_sec
-		WHEN account_label_state.did_until_sec IS NULL THEN excluded.profile_until_sec
-		WHEN (excluded.profile_until_sec, excluded.profile_until_nsec)
-		  >= (account_label_state.did_until_sec, account_label_state.did_until_nsec)
-		THEN excluded.profile_until_sec
-		ELSE account_label_state.did_until_sec
-	END,
-	active_until_nsec = CASE
-		WHEN excluded.profile_until_sec IS NULL THEN account_label_state.did_until_nsec
-		WHEN account_label_state.did_until_sec IS NULL THEN excluded.profile_until_nsec
-		WHEN (excluded.profile_until_sec, excluded.profile_until_nsec)
-		  >= (account_label_state.did_until_sec, account_label_state.did_until_nsec)
-		THEN excluded.profile_until_nsec
-		ELSE account_label_state.did_until_nsec
+	active_until_us = CASE
+		WHEN excluded.profile_until_us IS NULL THEN account_label_state.did_until_us
+		WHEN account_label_state.did_until_us IS NULL THEN excluded.profile_until_us
+		ELSE max(excluded.profile_until_us, account_label_state.did_until_us)
 	END
 WHERE account_label_state.profile_event_id = 0
-   OR (excluded.profile_sec, excluded.profile_nsec, excluded.profile_sub, excluded.profile_upstream_seq, excluded.profile_batch_pos, excluded.profile_event_id)
-    > (account_label_state.profile_sec, account_label_state.profile_nsec, account_label_state.profile_sub, account_label_state.profile_upstream_seq, account_label_state.profile_batch_pos, account_label_state.profile_event_id)`
+   OR (excluded.profile_us, excluded.profile_upstream_seq, excluded.profile_batch_pos, excluded.profile_event_id)
+    > (account_label_state.profile_us, account_label_state.profile_upstream_seq, account_label_state.profile_batch_pos, account_label_state.profile_event_id)`
 
 const upsertLabeledRecordSQL = `
-INSERT INTO labeled_records (
-	uri, collection_id,
-	latest_sec, latest_nsec, latest_sub,
-	sort_sec, sort_nsec, sort_sub,
-	next_lookup
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO labeled_records (uri, collection_id, latest_us, sort_us, next_lookup)
+VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (uri) DO UPDATE SET
-	latest_sec = CASE
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.latest_sec, labeled_records.latest_nsec, labeled_records.latest_sub)
-		THEN excluded.latest_sec
-		ELSE labeled_records.latest_sec
-	END,
-	latest_nsec = CASE
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.latest_sec, labeled_records.latest_nsec, labeled_records.latest_sub)
-		THEN excluded.latest_nsec
-		ELSE labeled_records.latest_nsec
-	END,
-	latest_sub = CASE
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.latest_sec, labeled_records.latest_nsec, labeled_records.latest_sub)
-		THEN excluded.latest_sub
-		ELSE labeled_records.latest_sub
-	END,
-	sort_sec = CASE
-		WHEN labeled_records.created_sec IS NOT NULL THEN labeled_records.created_sec
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.sort_sec, labeled_records.sort_nsec, labeled_records.sort_sub)
-		THEN excluded.latest_sec
-		ELSE labeled_records.sort_sec
-	END,
-	sort_nsec = CASE
-		WHEN labeled_records.created_sec IS NOT NULL THEN labeled_records.created_nsec
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.sort_sec, labeled_records.sort_nsec, labeled_records.sort_sub)
-		THEN excluded.latest_nsec
-		ELSE labeled_records.sort_nsec
-	END,
-	sort_sub = CASE
-		WHEN labeled_records.created_sec IS NOT NULL THEN labeled_records.created_sub
-		WHEN (excluded.latest_sec, excluded.latest_nsec, excluded.latest_sub)
-		   > (labeled_records.sort_sec, labeled_records.sort_nsec, labeled_records.sort_sub)
-		THEN excluded.latest_sub
-		ELSE labeled_records.sort_sub
-	END`
+	latest_us = max(labeled_records.latest_us, excluded.latest_us),
+	sort_us = coalesce(labeled_records.created_us, max(labeled_records.sort_us, excluded.latest_us))`
 
 const upsertLabelerValueSQL = `
-INSERT INTO labeler_values (
-	labeler_id, value, applied_count, negated_count,
-	first_sec, first_nsec, latest_sec, latest_nsec
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (labeler_id, value) DO UPDATE SET
+INSERT INTO labeler_values (labeler_id, value_id, applied_count, negated_count, first_us, latest_us)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (labeler_id, value_id) DO UPDATE SET
 	applied_count = labeler_values.applied_count + excluded.applied_count,
 	negated_count = labeler_values.negated_count + excluded.negated_count,
-	first_sec = CASE
-		WHEN (excluded.first_sec, excluded.first_nsec) < (labeler_values.first_sec, labeler_values.first_nsec)
-		THEN excluded.first_sec
-		ELSE labeler_values.first_sec
-	END,
-	first_nsec = CASE
-		WHEN (excluded.first_sec, excluded.first_nsec) < (labeler_values.first_sec, labeler_values.first_nsec)
-		THEN excluded.first_nsec
-		ELSE labeler_values.first_nsec
-	END,
-	latest_sec = CASE
-		WHEN (excluded.latest_sec, excluded.latest_nsec) > (labeler_values.latest_sec, labeler_values.latest_nsec)
-		THEN excluded.latest_sec
-		ELSE labeler_values.latest_sec
-	END,
-	latest_nsec = CASE
-		WHEN (excluded.latest_sec, excluded.latest_nsec) > (labeler_values.latest_sec, labeler_values.latest_nsec)
-		THEN excluded.latest_nsec
-		ELSE labeler_values.latest_nsec
-	END`
+	first_us = min(labeler_values.first_us, excluded.first_us),
+	latest_us = max(labeler_values.latest_us, excluded.latest_us)`

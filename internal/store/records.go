@@ -21,13 +21,13 @@ type IndexedRecord struct {
 	CreatedAt     string `json:"createdAt,omitempty"`
 	LatestLabelAt string `json:"latestLabelAt"`
 	Deleted       bool   `json:"deleted,omitempty"`
-	SortKey       string `json:"-"`
+	SortUS        int64  `json:"-"`
 }
 
 // RecordPosition identifies one row in a paginated labeled-records listing.
 type RecordPosition struct {
-	SortKey string `json:"sort"`
-	ID      int64  `json:"id"`
+	SortUS int64 `json:"t"`
+	ID     int64 `json:"id"`
 }
 
 // RecordQuery selects a page of labeled records belonging to one repo DID.
@@ -86,16 +86,6 @@ func ParseRecordURI(uri string) (did, collection, rkey string, ok bool) {
 	return did, collection, rkey, true
 }
 
-func formatRFC3339UTC(key string) string {
-	if key == "" {
-		return ""
-	}
-	if strings.HasSuffix(key, "Z") {
-		return key
-	}
-	return key + "Z"
-}
-
 // ListLabeledRecords pages distinct labeled records for one repo DID across
 // all collections (or one collection when query.Collection is set).
 func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]IndexedRecord, *RecordPosition, error) {
@@ -105,30 +95,20 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 	if query.Limit < 1 || query.Limit > 200 {
 		return nil, nil, ErrInvalidLimit
 	}
-	deactivated, err := s.IsAccountDeactivated(ctx, query.DID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if deactivated {
+	if s.isDeactivated(query.DID) {
 		return []IndexedRecord{}, nil, nil
 	}
 	statement := `SELECT
 			r.id, r.uri, r.repo, c.nsid, r.cid,
-			r.created_sec, r.created_nsec, r.created_sub,
-			r.latest_sec, r.latest_nsec, r.latest_sub,
-			r.sort_sec, r.sort_nsec, r.sort_sub,
-			r.deleted
+			r.created_us, r.latest_us, r.sort_us, r.deleted
 		FROM labeled_records r
 		JOIN record_collections c ON c.id = r.collection_id
 		WHERE r.repo = ?`
 	args := []any{query.DID}
 	if query.Collection != "" {
 		collectionID, found, err := s.lookupCollectionID(ctx, query.Collection)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !found {
-			return []IndexedRecord{}, nil, nil
+		if err != nil || !found {
+			return []IndexedRecord{}, nil, err
 		}
 		statement += " AND r.collection_id = ?"
 		args = append(args, collectionID)
@@ -146,20 +126,16 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 			WHERE subject_uri = r.uri AND subject_cid IN ('', r.cid))
 	)`
 	if query.Before.ID > 0 {
-		sec, nsec, sub, ok := parseCreationKey(query.Before.SortKey)
-		if !ok {
-			return nil, nil, ErrInvalidCursor
-		}
 		cmp := "<"
 		if query.Reverse {
 			cmp = ">"
 		}
-		statement += " AND (r.sort_sec, r.sort_nsec, r.sort_sub, r.id) " + cmp + " (?, ?, ?, ?)"
-		args = append(args, sec, nsec, sub, query.Before.ID)
+		statement += " AND (r.sort_us, r.id) " + cmp + " (?, ?)"
+		args = append(args, query.Before.SortUS, query.Before.ID)
 	}
-	order := " ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT ?"
+	order := " ORDER BY r.sort_us DESC, r.id DESC LIMIT ?"
 	if query.Reverse {
-		order = " ORDER BY r.sort_sec ASC, r.sort_nsec ASC, r.sort_sub ASC, r.id ASC LIMIT ?"
+		order = " ORDER BY r.sort_us ASC, r.id ASC LIMIT ?"
 	}
 	rows, err := s.readDB.QueryContext(ctx, statement+order, append(args, query.Limit+1)...)
 	if err != nil {
@@ -171,34 +147,27 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 	for rows.Next() {
 		if len(records) == query.Limit {
 			last := records[query.Limit-1]
-			return records, &RecordPosition{SortKey: last.SortKey, ID: last.ID}, nil
+			return records, &RecordPosition{SortUS: last.SortUS, ID: last.ID}, nil
 		}
 		var (
-			rec                   IndexedRecord
-			createdSec            sql.NullInt64
-			createdNsec           int64
-			createdSub            string
-			latestSec, latestNsec int64
-			latestSub             string
-			sortSec, sortNsec     int64
-			sortSub               string
-			deletedInt            int
+			rec        IndexedRecord
+			createdUS  sql.NullInt64
+			latestUS   int64
+			sortUS     int64
+			deletedInt int
 		)
 		if err := rows.Scan(
 			&rec.ID, &rec.URI, &rec.DID, &rec.Collection, &rec.CID,
-			&createdSec, &createdNsec, &createdSub,
-			&latestSec, &latestNsec, &latestSub,
-			&sortSec, &sortNsec, &sortSub,
-			&deletedInt,
+			&createdUS, &latestUS, &sortUS, &deletedInt,
 		); err != nil {
 			return nil, nil, err
 		}
 		_, _, rec.Rkey, _ = ParseRecordURI(rec.URI)
-		if createdSec.Valid {
-			rec.CreatedAt = formatRFC3339UTC(formatCreationKey(createdSec.Int64, createdNsec, createdSub))
+		if createdUS.Valid {
+			rec.CreatedAt = formatMicrosRFC3339(createdUS.Int64)
 		}
-		rec.LatestLabelAt = formatRFC3339UTC(formatCreationKey(latestSec, latestNsec, latestSub))
-		rec.SortKey = formatCreationKey(sortSec, sortNsec, sortSub)
+		rec.LatestLabelAt = formatMicrosRFC3339(latestUS)
+		rec.SortUS = sortUS
 		rec.Deleted = deletedInt != 0
 		records = append(records, rec)
 	}
@@ -208,11 +177,7 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 // ListRepoCollections returns per-collection counts of labeled records for one
 // repo DID, ordered by collection NSID.
 func (s *Store) ListRepoCollections(ctx context.Context, did string, includeDeleted bool) ([]CollectionCount, error) {
-	deactivated, err := s.IsAccountDeactivated(ctx, did)
-	if err != nil {
-		return nil, err
-	}
-	if deactivated {
+	if s.isDeactivated(did) {
 		return []CollectionCount{}, nil
 	}
 	statement := `SELECT c.nsid, count(*)
@@ -302,44 +267,27 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 				return err
 			}
 		case RecordLookupLive:
-			var createdSecArg any
-			var createdNsec int64
-			var createdSub string
-			if sec, nsec, sub, ok := parseCreationKey(r.CreatedAt); ok {
-				createdSecArg = sec
-				createdNsec = nsec
-				createdSub = sub
+			var createdUS any
+			if us, ok := parseMicros(r.CreatedAt); ok {
+				createdUS = us
 			}
 			sortKey := r.SortKey
 			if sortKey == "" {
 				sortKey = r.CreatedAt
 			}
-			var sortSecArg any
-			var sortNsec int64
-			var sortSub string
-			if sec, nsec, sub, ok := parseCreationKey(sortKey); ok {
-				sortSecArg = sec
-				sortNsec = nsec
-				sortSub = sub
+			var sortUS any
+			if us, ok := parseMicros(sortKey); ok {
+				sortUS = us
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE labeled_records
 				SET cid = ?,
-					created_sec = ?,
-					created_nsec = ?,
-					created_sub = ?,
-					sort_sec = coalesce(?, latest_sec),
-					sort_nsec = CASE WHEN ? IS NOT NULL THEN ? ELSE latest_nsec END,
-					sort_sub = CASE WHEN ? IS NOT NULL THEN ? ELSE latest_sub END,
+					created_us = ?,
+					sort_us = coalesce(?, latest_us),
 					deleted = 0,
 					next_lookup = ?
 				WHERE uri = ?`,
-				r.CID,
-				createdSecArg, createdNsec, createdSub,
-				sortSecArg,
-				sortSecArg, sortNsec,
-				sortSecArg, sortSub,
-				nextLookup, r.URI); err != nil {
+				r.CID, createdUS, sortUS, nextLookup, r.URI); err != nil {
 				return err
 			}
 		}

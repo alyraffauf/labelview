@@ -181,7 +181,7 @@ func isPermanentMiss(statusCode int, xrpcError, message string) bool {
 	return false
 }
 
-// tidSortKey derives a normalized creation key when rkey is a valid ATProto TID
+// tidSortKey derives an RFC 3339 timestamp when rkey is a valid ATProto TID
 // and the record itself does not carry a createdAt timestamp.
 func tidSortKey(rkey string) string {
 	tid, err := syntax.ParseTID(rkey)
@@ -192,7 +192,7 @@ func tidSortKey(rkey string) string {
 	if t.Year() < 2000 || t.Year() > 2100 {
 		return ""
 	}
-	return store.NormalizeCreationKey(t.Format(store.CreationKeyFormat + ".000000"))
+	return t.Format(time.RFC3339Nano)
 }
 
 func (i *Index) lookup(ctx context.Context, uri string) (store.RecordLookupResult, error) {
@@ -249,8 +249,8 @@ func (i *Index) lookup(ctx context.Context, uri string) (store.RecordLookupResul
 			CreatedAt string `json:"createdAt"`
 		}
 		if json.Unmarshal(record.Value, &meta) == nil && meta.CreatedAt != "" {
-			if instant, fraction, err := labelutil.ParseTimestamp(meta.CreatedAt); err == nil {
-				createdAt = labelutil.CreationKey(instant, fraction)
+			if instant, err := labelutil.ParseTimestamp(meta.CreatedAt); err == nil {
+				createdAt = instant.UTC().Format(time.RFC3339Nano)
 			}
 		}
 	}

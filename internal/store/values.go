@@ -17,9 +17,8 @@ type LabelerValue struct {
 
 // LabelerValuePosition identifies one row in a paginated labeler-values listing.
 type LabelerValuePosition struct {
-	Sec   int64  `json:"sec"`
-	Nsec  int64  `json:"nsec,omitempty"`
-	Value string `json:"val"`
+	TimeUS int64  `json:"t"`
+	Value  string `json:"val"`
 }
 
 // LabelerValueQuery selects a page of distinct label values used by one labeler.
@@ -43,24 +42,16 @@ func (s *Store) ListLabelerValues(ctx context.Context, query LabelerValueQuery) 
 		return []LabelerValue{}, nil, err
 	}
 
-	stmt := `SELECT value, applied_count, negated_count, first_sec, first_nsec, latest_sec, latest_nsec
-		FROM labeler_values
-		WHERE labeler_id = ?`
+	stmt := `SELECT v.value, lv.applied_count, lv.negated_count, lv.first_us, lv.latest_us
+		FROM labeler_values lv
+		JOIN label_values v ON v.id = lv.value_id
+		WHERE lv.labeler_id = ?`
 	args := []any{issuer}
 	if query.Before.Value != "" {
-		// Index order is (latest_sec DESC, latest_nsec DESC, value ASC).
-		stmt += ` AND (
-			latest_sec < ?
-			OR (latest_sec = ? AND latest_nsec < ?)
-			OR (latest_sec = ? AND latest_nsec = ? AND value > ?)
-		)`
-		args = append(args,
-			query.Before.Sec,
-			query.Before.Sec, query.Before.Nsec,
-			query.Before.Sec, query.Before.Nsec, query.Before.Value,
-		)
+		stmt += ` AND (lv.latest_us < ? OR (lv.latest_us = ? AND v.value > ?))`
+		args = append(args, query.Before.TimeUS, query.Before.TimeUS, query.Before.Value)
 	}
-	stmt += " ORDER BY latest_sec DESC, latest_nsec DESC, value ASC LIMIT ?"
+	stmt += " ORDER BY lv.latest_us DESC, v.value ASC LIMIT ?"
 	args = append(args, query.Limit+1)
 
 	rows, err := s.readDB.QueryContext(ctx, stmt, args...)
@@ -74,21 +65,20 @@ func (s *Store) ListLabelerValues(ctx context.Context, query LabelerValueQuery) 
 		if len(values) == query.Limit {
 			last := values[query.Limit-1]
 			return values, &LabelerValuePosition{
-				Sec:   last.LatestActivityAt.Unix(),
-				Nsec:  int64(last.LatestActivityAt.Nanosecond()),
-				Value: last.Value,
+				TimeUS: timeToMicros(last.LatestActivityAt),
+				Value:  last.Value,
 			}, nil
 		}
 		var item LabelerValue
-		var firstSec, firstNsec, latestSec, latestNsec int64
+		var firstUS, latestUS int64
 		if err := rows.Scan(
 			&item.Value, &item.AppliedCount, &item.NegatedCount,
-			&firstSec, &firstNsec, &latestSec, &latestNsec,
+			&firstUS, &latestUS,
 		); err != nil {
 			return nil, nil, err
 		}
-		item.FirstSeenAt = time.Unix(firstSec, firstNsec).UTC()
-		item.LatestActivityAt = time.Unix(latestSec, latestNsec).UTC()
+		item.FirstSeenAt = microsToTime(firstUS)
+		item.LatestActivityAt = microsToTime(latestUS)
 		values = append(values, item)
 	}
 	return values, nil, rows.Err()

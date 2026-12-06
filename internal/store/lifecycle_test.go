@@ -259,13 +259,13 @@ func TestAccountLifecycleQueryPlans(t *testing.T) {
 	}
 
 	checkNoScan("collect_record_deltas", `
-		SELECT labeler_id, value,
+		SELECT labeler_id, value_id,
 			sum(CASE WHEN negated = 0 THEN 1 ELSE 0 END),
 			sum(CASE WHEN negated != 0 THEN 1 ELSE 0 END),
 			max(CASE WHEN subject_uri = ? THEN 1 ELSE 0 END)
 		FROM label_events
 		WHERE subject_uri >= ? AND subject_uri < ?
-		GROUP BY labeler_id, value`, profileURI, prefixStart, prefixEnd)
+		GROUP BY labeler_id, value_id`, profileURI, prefixStart, prefixEnd)
 	checkNoScan("delete_account_label_state",
 		`DELETE FROM account_label_state WHERE labeler_id = ? AND value_id = ? AND account_did = ?`,
 		1, 1, did)
@@ -284,13 +284,8 @@ func TestAccountLifecycleQueryPlans(t *testing.T) {
 	checkNoScan("list_labeler_events_filtered", `
 		SELECT e.id FROM label_events e
 		WHERE e.labeler_id = ? AND NOT EXISTS (
-			SELECT 1 FROM deactivated_accounts d
-			WHERE d.did = CASE
-				WHEN e.subject_uri GLOB 'at://did:*/*'
-				THEN substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-				ELSE e.subject_uri
-			END
+			SELECT 1 FROM deactivated_accounts d WHERE d.did = e.subject_did
 		)
-		ORDER BY e.created_sec DESC, e.created_nsec DESC, e.created_sub DESC, e.id DESC
+		ORDER BY e.created_us DESC, e.id DESC
 		LIMIT 51`, 1)
 }

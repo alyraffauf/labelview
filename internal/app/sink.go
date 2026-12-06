@@ -305,8 +305,7 @@ func (s sink) log(message string, args ...any) {
 
 // parseTimestamp accepts the RFC 3339 timestamps the relay emits.
 func parseTimestamp(value string) (time.Time, error) {
-	timestamp, _, err := labelutil.ParseTimestamp(value)
-	return timestamp, err
+	return labelutil.ParseTimestamp(value)
 }
 
 // parseOptionalTimestamp treats an absent timestamp as zero and isolates a

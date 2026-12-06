@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -120,11 +121,8 @@ type Event struct {
 	Value            string
 	Negated          bool
 	CreatedAt        time.Time
-	// CreatedKey orders the event by creation time with full fractional
-	// precision. Empty derives a nanosecond key from CreatedAt.
-	CreatedKey string
-	ReceivedAt time.Time
-	ExpiresAt  *time.Time
+	ReceivedAt       time.Time
+	ExpiresAt        *time.Time
 	// RawCBOR is the label's original CBOR encoding as delivered, or nil when
 	// the source did not preserve it.
 	RawCBOR []byte
@@ -331,17 +329,6 @@ func registerSQLiteFuncs() {
 			},
 		)
 	})
-}
-
-// extractSubNano extracts any trimmed fractional-second digits beyond the
-// ninth (nanosecond) digit from a creation key. Empty for >=99.9999% of labels.
-func extractSubNano(key string) string {
-	key = NormalizeCreationKey(key)
-	_, frac, ok := strings.Cut(key, ".")
-	if !ok || len(frac) <= 9 {
-		return ""
-	}
-	return strings.TrimRight(frac[9:], "0")
 }
 
 func valueAsString(v driver.Value) string {
@@ -833,88 +820,53 @@ func (s *Store) BindRelay(ctx context.Context, identity string) error {
 	return nil
 }
 
-// Fixed-width UTC timestamps preserve chronological order in SQLite's text index.
+// Fixed-width UTC timestamps preserve chronological order in SQLite's text columns
+// and canonical event hashes.
 const timestampFormat = "2006-01-02T15:04:05.000000000Z"
 
-// Creation keys order label events by creation time in plain text comparison:
-// the UTC timestamp through seconds followed by trimmed fractional-second
-// digits (no trailing zeros or 'Z', up to CreationKeyFractionDigits), so
-// ordering holds even for fractions beyond Go's nanosecond precision.
 const (
-	// CreationKeyFractionDigits is the maximum number of fractional digits
-	// preserved in a creation key.
-	CreationKeyFractionDigits = 30
-	// CreationKeyFormat formats a creation key's UTC seconds prefix.
-	CreationKeyFormat = "2006-01-02T15:04:05"
-	// nanoCreationKeyFormat derives a key when only a parsed time is known.
-	nanoCreationKeyFormat = CreationKeyFormat + ".000000000"
+	// permanentUntilUS marks an active label with no expiry in account_label_state.
+	permanentUntilUS   int64 = math.MaxInt64
+	maxTimestampMicros int64 = math.MaxInt64 - 1
 )
 
-// creationKeyFromTime derives a compact nanosecond-precision creation key
-// without trailing fractional zeros. Callers that still hold the original
-// timestamp text should build the key from its fraction digits instead.
-func creationKeyFromTime(value time.Time) string {
-	return NormalizeCreationKey(value.UTC().Format(nanoCreationKeyFormat))
+// timeToMicros converts t to Unix microseconds, clamping extreme sentinel years
+// so permanentUntilUS (math.MaxInt64) remains strictly reserved for non-expiring labels.
+func timeToMicros(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	u := t.UTC()
+	sec := u.Unix()
+	if sec >= math.MaxInt64/1_000_000 {
+		return maxTimestampMicros
+	}
+	if sec <= math.MinInt64/1_000_000 {
+		return math.MinInt64
+	}
+	return u.UnixMicro()
 }
 
-// NormalizeCreationKey strips trailing 'Z', trailing fractional zeros, and any
-// trailing '.' so keys stay compact while preserving exact lexicographic
-// chronological order (including fractional precision beyond nanoseconds).
-func NormalizeCreationKey(key string) string {
-	key = strings.TrimSuffix(key, "Z")
-	if strings.ContainsRune(key, '.') {
-		key = strings.TrimRight(key, "0")
-		key = strings.TrimSuffix(key, ".")
-	}
-	return key
+func microsToTime(us int64) time.Time {
+	return time.UnixMicro(us).UTC()
 }
 
-// formatCreationKey reconstructs a normalized UTC creation key from integer
-// seconds, nanoseconds, and any trimmed sub-nanosecond digits.
-func formatCreationKey(sec, nsec int64, sub string) string {
-	base := time.Unix(sec, 0).UTC().Format(CreationKeyFormat)
-	if nsec == 0 && sub == "" {
-		return base
-	}
-	frac := strings.TrimRight(fmt.Sprintf("%09d", nsec)+sub, "0")
-	if frac == "" {
-		return base
-	}
-	return base + "." + frac
+func formatMicrosRFC3339(us int64) string {
+	return time.UnixMicro(us).UTC().Format(time.RFC3339Nano)
 }
 
-// parseCreationKey splits a normalized UTC creation key (with or without
-// trailing 'Z') into Unix seconds, nanoseconds, and sub-nanosecond tail.
-func parseCreationKey(key string) (sec, nsec int64, sub string, ok bool) {
-	key = NormalizeCreationKey(key)
-	if key == "" {
-		return 0, 0, "", false
+// parseMicros parses an RFC 3339 or bare UTC timestamp string into Unix microseconds.
+func parseMicros(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
 	}
-	base, frac, hasFrac := strings.Cut(key, ".")
-	t, err := time.Parse(CreationKeyFormat, base)
-	if err != nil {
-		return 0, 0, "", false
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return timeToMicros(t), true
 	}
-	sec = t.UTC().Unix()
-	if !hasFrac || frac == "" {
-		return sec, 0, "", true
+	if t, err := time.Parse("2006-01-02T15:04:05.999999999", raw); err == nil {
+		return timeToMicros(t), true
 	}
-	nanoPart := frac
-	if len(nanoPart) > 9 {
-		sub = strings.TrimRight(nanoPart[9:], "0")
-		nanoPart = nanoPart[:9]
-	}
-	for len(nanoPart) < 9 {
-		nanoPart += "0"
-	}
-	for i := range 9 {
-		c := nanoPart[i]
-		if c < '0' || c > '9' {
-			return 0, 0, "", false
-		}
-		nsec = nsec*10 + int64(c-'0')
-	}
-	return sec, nsec, sub, true
+	return 0, false
 }
 
 func encodeTime(value time.Time) string {

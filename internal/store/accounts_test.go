@@ -14,8 +14,7 @@ import (
 )
 
 type refTargetEvent struct {
-	sec, nsec   int64
-	sub         string
+	timeUS      int64
 	upstreamSeq int64
 	batchPos    int
 	id          int64
@@ -25,8 +24,8 @@ type refTargetEvent struct {
 
 func targetNewer(a, b refTargetEvent) bool {
 	return compareTargetEvent(
-		a.sec, a.nsec, a.sub, a.upstreamSeq, int64(a.batchPos), a.id,
-		b.sec, b.nsec, b.sub, b.upstreamSeq, int64(b.batchPos), b.id,
+		a.timeUS, a.upstreamSeq, int64(a.batchPos), a.id,
+		b.timeUS, b.upstreamSeq, int64(b.batchPos), b.id,
 	) > 0
 }
 
@@ -43,18 +42,17 @@ type refAccountState struct {
 	prof    refTargetEvent
 }
 
-func (st refAccountState) latest() (sec, nsec int64, sub string) {
+func (st refAccountState) latest() int64 {
 	if !st.hasProf {
-		return st.did.sec, st.did.nsec, st.did.sub
+		return st.did.timeUS
 	}
 	if !st.hasDID {
-		return st.prof.sec, st.prof.nsec, st.prof.sub
+		return st.prof.timeUS
 	}
-	if compareTargetEvent(st.did.sec, st.did.nsec, st.did.sub, 0, 0, 0,
-		st.prof.sec, st.prof.nsec, st.prof.sub, 0, 0, 0) >= 0 {
-		return st.did.sec, st.did.nsec, st.did.sub
+	if st.did.timeUS >= st.prof.timeUS {
+		return st.did.timeUS
 	}
-	return st.prof.sec, st.prof.nsec, st.prof.sub
+	return st.prof.timeUS
 }
 
 func (st refAccountState) resolve(now time.Time) (status string, expiresAt *time.Time) {
@@ -181,10 +179,8 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 			}
 			// Include out-of-order timestamps, ties, and negative timestamps.
 			offsetSec := rapid.Int64Range(-100, 100).Draw(t, "offsetSec")
-			nsec := rapid.SampledFrom([]int{0, 500000000}).Draw(t, "nsec")
-			created := base.Add(time.Duration(offsetSec)*time.Second + time.Duration(nsec)*time.Nanosecond)
-			sub := rapid.SampledFrom([]string{"", "1", "5"}).Draw(t, "sub")
-			createdKey := created.UTC().Format("2006-01-02T15:04:05.000000000") + sub
+			usec := rapid.SampledFrom([]int{0, 500000}).Draw(t, "usec")
+			created := base.Add(time.Duration(offsetSec)*time.Second + time.Duration(usec)*time.Microsecond)
 			negated := rapid.Bool().Draw(t, "negated")
 			var exp *time.Time
 			if !negated && rapid.Bool().Draw(t, "hasExpiry") {
@@ -200,7 +196,6 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 				Value:            val,
 				Negated:          negated,
 				CreatedAt:        created,
-				CreatedKey:       createdKey,
 				ExpiresAt:        exp,
 			}
 
@@ -247,9 +242,7 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 			key := refAccountKey{labeler: ev.LabelerDID, value: ev.Value, account: acct}
 			st := model[key]
 			te := refTargetEvent{
-				sec:         ev.CreatedAt.UTC().Unix(),
-				nsec:        int64(ev.CreatedAt.UTC().Nanosecond()),
-				sub:         extractSubNano(ev.CreatedKey),
+				timeUS:      timeToMicros(ev.CreatedAt),
 				upstreamSeq: ev.UpstreamSequence,
 				batchPos:    ev.BatchPosition,
 				id:          int64(idx + 1),
@@ -280,8 +273,7 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 					for _, reverse := range []bool{false, true} {
 						type wantRow struct {
 							did       string
-							sec, nsec int64
-							sub       string
+							timeUS    int64
 							status    string
 							expiresAt *time.Time
 						}
@@ -294,9 +286,8 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 							if activeOnly && status != AccountLabelActive {
 								continue
 							}
-							sec, nsec, sub := st.latest()
 							want = append(want, wantRow{
-								did: key.account, sec: sec, nsec: nsec, sub: sub,
+								did: key.account, timeUS: st.latest(),
 								status: status, expiresAt: exp,
 							})
 						}
@@ -332,8 +323,8 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 						for i := 1; i < len(got); i++ {
 							a, b := got[i-1], got[i]
 							cmp := compareTargetEvent(
-								a.LatestActivityAt.Unix(), int64(a.LatestActivityAt.Nanosecond()), a.LatestSub, 0, 0, a.ID,
-								b.LatestActivityAt.Unix(), int64(b.LatestActivityAt.Nanosecond()), b.LatestSub, 0, 0, b.ID,
+								timeToMicros(a.LatestActivityAt), 0, 0, a.ID,
+								timeToMicros(b.LatestActivityAt), 0, 0, b.ID,
 							)
 							if (!reverse && cmp <= 0) || (reverse && cmp >= 0) {
 								t.Fatalf("out of order (rev=%v): %+v before %+v", reverse, a, b)
@@ -356,9 +347,9 @@ func TestAccountLabelStateModelProperty(t *testing.T) {
 							if g.Status != w.status {
 								t.Fatalf("account %s status = %q, want %q", w.did, g.Status, w.status)
 							}
-							if g.LatestActivityAt.Unix() != w.sec || int64(g.LatestActivityAt.Nanosecond()) != w.nsec || g.LatestSub != w.sub {
-								t.Fatalf("account %s latest = (%v,%q), want (%d,%d,%q)",
-									w.did, g.LatestActivityAt, g.LatestSub, w.sec, w.nsec, w.sub)
+							if timeToMicros(g.LatestActivityAt) != w.timeUS {
+								t.Fatalf("account %s latest = %v, want %v",
+									w.did, g.LatestActivityAt, microsToTime(w.timeUS))
 							}
 							if (g.ExpiresAt == nil) != (w.expiresAt == nil) ||
 								(g.ExpiresAt != nil && !g.ExpiresAt.Equal(*w.expiresAt)) {

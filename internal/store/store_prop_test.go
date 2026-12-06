@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ type modelEvent struct {
 	value      string
 	negated    bool
 	createdAt  time.Time
-	createdKey string
+	createdUS  int64
 	expiresAt  *time.Time
 	signature  []byte
 	rawCBOR    []byte
@@ -45,9 +44,9 @@ type modelRecord struct {
 	collection    string
 	rkey          string
 	cid           string
-	createdAt     string
-	latestLabelAt string
-	sortKey       string
+	createdUS     *int64
+	latestLabelUS int64
+	sortUS        int64
 	deleted       bool
 	nextLookup    int64
 }
@@ -121,15 +120,8 @@ func genPropEvent(t *rapid.T, label string, fixedLabeler string) Event {
 		lbl = rapid.SampledFrom(propLabelers).Draw(t, label+".labeler")
 	}
 	sec := rapid.Int64Range(1700000000, 1700000010).Draw(t, label+".sec")
-	// Include same-second sub-nanosecond fractions to stress CreatedKey ordering.
-	nano := rapid.SampledFrom([]int64{0, 123456789, 500000000}).Draw(t, label+".nano")
-	createdAt := time.Unix(sec, nano).UTC()
-	var createdKey string
-	if rapid.Bool().Draw(t, label+".explicitKey") {
-		extra := rapid.SampledFrom([]string{"", "1", "2", "00", "500"}).Draw(t, label+".subNano")
-		frac := fmt.Sprintf("%09d%s", nano, extra)
-		createdKey = createdAt.Format(CreationKeyFormat) + "." + frac
-	}
+	usec := rapid.SampledFrom([]int64{0, 123456, 500000}).Draw(t, label+".usec")
+	createdAt := time.Unix(sec, usec*1000).UTC()
 	var expiresAt *time.Time
 	if rapid.Bool().Draw(t, label+".hasExp") {
 		exp := createdAt.Add(24 * time.Hour)
@@ -144,7 +136,6 @@ func genPropEvent(t *rapid.T, label string, fixedLabeler string) Event {
 		Value:            rapid.SampledFrom(propValues).Draw(t, label+".val"),
 		Negated:          rapid.Bool().Draw(t, label+".neg"),
 		CreatedAt:        createdAt,
-		CreatedKey:       createdKey,
 		ExpiresAt:        expiresAt,
 		Signature:        []byte{1, 2, 3},
 		RawCBOR:          []byte{0xa1, 0x61, 'a', 0x01},
@@ -167,15 +158,7 @@ func (m *storeStateMachine) canonicalKey(e Event) modelCanonicalKey {
 	}
 }
 
-func (m *storeStateMachine) modelEventKey(e Event) string {
-	if e.CreatedKey == "" {
-		return creationKeyFromTime(e.CreatedAt)
-	}
-	return NormalizeCreationKey(e.CreatedKey)
-}
-
-func (m *storeStateMachine) maybeQueueRecord(subjectURI, createdKey string) {
-	// Mirror the SQLite trigger predicate independently in Go for all collections.
+func (m *storeStateMachine) maybeQueueRecord(subjectURI string, createdUS int64) {
 	repo, col, rkey, ok := ParseRecordURI(subjectURI)
 	if !ok {
 		return
@@ -184,15 +167,15 @@ func (m *storeStateMachine) maybeQueueRecord(subjectURI, createdKey string) {
 	if !exists {
 		m.records[subjectURI] = &modelRecord{
 			uri: subjectURI, repo: repo, collection: col, rkey: rkey,
-			latestLabelAt: createdKey, sortKey: createdKey,
+			latestLabelUS: createdUS, sortUS: createdUS,
 		}
 		return
 	}
-	if createdKey > rec.latestLabelAt {
-		rec.latestLabelAt = createdKey
+	if createdUS > rec.latestLabelUS {
+		rec.latestLabelUS = createdUS
 	}
-	if rec.createdAt == "" && createdKey > rec.sortKey {
-		rec.sortKey = createdKey
+	if rec.createdUS == nil && createdUS > rec.sortUS {
+		rec.sortUS = createdUS
 	}
 }
 
@@ -293,14 +276,14 @@ func (m *storeStateMachine) ApplyRelayFrame(t *rapid.T) {
 		if m.storeRawCBOR {
 			raw = ev.RawCBOR
 		}
-		evKey := m.modelEventKey(ev)
+		evUS := timeToMicros(ev.CreatedAt)
 		m.events = append(m.events, modelEvent{
 			id: m.nextEventID, sequence: seq, labelerDID: ev.LabelerDID,
 			subjectURI: ev.SubjectURI, subjectCID: ev.SubjectCID, value: ev.Value,
-			negated: ev.Negated, createdAt: ev.CreatedAt, createdKey: evKey,
+			negated: ev.Negated, createdAt: ev.CreatedAt, createdUS: evUS,
 			expiresAt: ev.ExpiresAt, signature: sig, rawCBOR: raw, via: ViaRelay,
 		})
-		m.maybeQueueRecord(ev.SubjectURI, evKey)
+		m.maybeQueueRecord(ev.SubjectURI, evUS)
 	}
 	if svc != nil {
 		m.services[seq] = ServiceEvent{
@@ -470,14 +453,14 @@ func (m *storeStateMachine) ApplyOriginBatch(t *rapid.T) {
 			if m.storeRawCBOR {
 				raw = ev.RawCBOR
 			}
-			evKey := m.modelEventKey(ev)
+			evUS := timeToMicros(ev.CreatedAt)
 			m.events = append(m.events, modelEvent{
 				id: m.nextEventID, sequence: 0, labelerDID: ev.LabelerDID,
 				subjectURI: ev.SubjectURI, subjectCID: ev.SubjectCID, value: ev.Value,
-				negated: ev.Negated, createdAt: ev.CreatedAt, createdKey: evKey,
+				negated: ev.Negated, createdAt: ev.CreatedAt, createdUS: evUS,
 				expiresAt: ev.ExpiresAt, signature: sig, rawCBOR: raw, via: ViaOrigin,
 			})
-			m.maybeQueueRecord(ev.SubjectURI, evKey)
+			m.maybeQueueRecord(ev.SubjectURI, evUS)
 		}
 	}
 	orig.labelsApplied += wantApplied
@@ -599,9 +582,10 @@ func (m *storeStateMachine) ResolveDueRecords(t *rapid.T) {
 			results[i] = RecordLookupResult{
 				URI: uri, Status: RecordLookupLive, CID: cid, CreatedAt: ts, SortKey: ts, Next: future,
 			}
+			us, _ := parseMicros(ts)
 			rec.cid = cid
-			rec.createdAt = NormalizeCreationKey(ts)
-			rec.sortKey = rec.createdAt
+			rec.createdUS = &us
+			rec.sortUS = us
 			rec.deleted = false
 			rec.nextLookup = future.Unix()
 		case 1: // Live record without createdAt (lexicon without timestamp field)
@@ -610,8 +594,8 @@ func (m *storeStateMachine) ResolveDueRecords(t *rapid.T) {
 				URI: uri, Status: RecordLookupLive, CID: cid, Next: future,
 			}
 			rec.cid = cid
-			rec.createdAt = ""
-			rec.sortKey = rec.latestLabelAt
+			rec.createdUS = nil
+			rec.sortUS = rec.latestLabelUS
 			rec.deleted = false
 			rec.nextLookup = future.Unix()
 		case 2: // Confirmed deleted record
@@ -727,7 +711,7 @@ func (m *storeStateMachine) Check(t *rapid.T) {
 			t.Fatalf("ListLabeledRecords(%s, del=%v): got %d (%+v), want %d", repo, includeDel, len(got), got, len(want))
 		}
 		for i := 1; i < len(got); i++ {
-			if got[i-1].SortKey < got[i].SortKey || (got[i-1].SortKey == got[i].SortKey && got[i-1].ID <= got[i].ID) {
+			if got[i-1].SortUS < got[i].SortUS || (got[i-1].SortUS == got[i].SortUS && got[i-1].ID <= got[i].ID) {
 				t.Fatalf("ListLabeledRecords(%s) out of order: %+v before %+v", repo, got[i-1], got[i])
 			}
 		}
@@ -740,9 +724,13 @@ func (m *storeStateMachine) Check(t *rapid.T) {
 			if !ok {
 				t.Fatalf("ListLabeledRecords(%s) missing %s", repo, wr.uri)
 			}
+			wantCreated := ""
+			if wr.createdUS != nil {
+				wantCreated = formatMicrosRFC3339(*wr.createdUS)
+			}
 			if gr.CID != wr.cid || gr.Collection != wr.collection || gr.Rkey != wr.rkey ||
-				gr.Deleted != wr.deleted || NormalizeCreationKey(gr.CreatedAt) != wr.createdAt ||
-				NormalizeCreationKey(gr.LatestLabelAt) != wr.latestLabelAt {
+				gr.Deleted != wr.deleted || gr.CreatedAt != wantCreated ||
+				gr.LatestLabelAt != formatMicrosRFC3339(wr.latestLabelUS) {
 				t.Fatalf("ListLabeledRecords(%s) record %s = %+v, want %+v", repo, wr.uri, gr, wr)
 			}
 		}
@@ -805,8 +793,11 @@ func (m *storeStateMachine) Check(t *rapid.T) {
 
 func sortModelEventsDesc(events []modelEvent) {
 	slices.SortFunc(events, func(a, b modelEvent) int {
-		if c := strings.Compare(b.createdKey, a.createdKey); c != 0 {
-			return c
+		if b.createdUS > a.createdUS {
+			return 1
+		}
+		if b.createdUS < a.createdUS {
+			return -1
 		}
 		if b.id > a.id {
 			return 1

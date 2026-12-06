@@ -23,11 +23,9 @@ type ActiveTarget struct {
 
 // TargetPosition identifies one row in a paginated active-targets listing.
 type TargetPosition struct {
-	Sec  int64  `json:"sec"`
-	Nsec int64  `json:"nsec,omitempty"`
-	Sub  string `json:"sub,omitempty"`
-	Kind int    `json:"kind,omitempty"`
-	ID   int64  `json:"id"`
+	TimeUS int64 `json:"t"`
+	Kind   int   `json:"kind,omitempty"`
+	ID     int64 `json:"id"`
 }
 
 // TargetQuery selects a page of active targets labeled by one issuer with an
@@ -54,14 +52,8 @@ type targetCandidate struct {
 }
 
 func targetCandidateAfter(a, b TargetPosition) bool {
-	if a.Sec != b.Sec {
-		return a.Sec > b.Sec
-	}
-	if a.Nsec != b.Nsec {
-		return a.Nsec > b.Nsec
-	}
-	if a.Sub != b.Sub {
-		return a.Sub > b.Sub
+	if a.TimeUS != b.TimeUS {
+		return a.TimeUS > b.TimeUS
 	}
 	if a.Kind != b.Kind {
 		return a.Kind > b.Kind
@@ -88,17 +80,21 @@ func (s *Store) ListActiveTargets(ctx context.Context, query TargetQuery) ([]Act
 	if err != nil || !found {
 		return []ActiveTarget{}, nil, err
 	}
+	valueID, found, err := s.lookupValueID(ctx, query.Value)
+	if err != nil || !found {
+		return []ActiveTarget{}, nil, err
+	}
 
 	now := query.Now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nowSec, nowNsec := now.Unix(), int64(now.Nanosecond())
+	nowUS := timeToMicros(now)
 	fetchLimit := query.Limit + 1
 
 	var accounts []targetCandidate
 	if query.IncludeAccounts {
-		accounts, err = s.listActiveAccountTargets(ctx, issuer, query.Value, nowSec, nowNsec, query.Before, fetchLimit)
+		accounts, err = s.listActiveAccountTargets(ctx, issuer, valueID, nowUS, query.Before, fetchLimit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -106,7 +102,7 @@ func (s *Store) ListActiveTargets(ctx context.Context, query TargetQuery) ([]Act
 
 	var records []targetCandidate
 	if query.IncludeRecords {
-		records, err = s.listActiveRecordTargets(ctx, issuer, query.Value, query.Collections, nowSec, nowNsec, query.Before, fetchLimit)
+		records, err = s.listActiveRecordTargets(ctx, issuer, valueID, query.Collections, nowUS, query.Before, fetchLimit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -147,8 +143,8 @@ func (s *Store) ListActiveTargets(ctx context.Context, query TargetQuery) ([]Act
 // application-time index so the returned timestamp is also the pagination key.
 const activeAccountTargetQuery = `WITH states AS NOT MATERIALIZED (
 	SELECT *,
-		(did_until_sec, did_until_nsec) > (?3, ?4) AS did_active,
-		(profile_until_sec, profile_until_nsec) > (?3, ?4) AND EXISTS (
+		did_until_us > ?3 AS did_active,
+		profile_until_us > ?3 AND EXISTS (
 			SELECT 1 FROM label_events e JOIN labeled_records r ON r.uri = e.subject_uri
 			WHERE e.id = account_label_state.profile_event_id AND r.deleted = 0
 			  AND (e.subject_cid = '' OR r.cid = e.subject_cid)
@@ -156,65 +152,59 @@ const activeAccountTargetQuery = `WITH states AS NOT MATERIALIZED (
 	FROM account_label_state WHERE labeler_id = ?1 AND value_id = ?2
 	  AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = account_label_state.account_did)
 )
-SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
-	SELECT account_did, did_sec AS latest_sec, did_nsec AS latest_nsec, did_sub AS latest_sub, id
-	FROM states WHERE did_until_sec IS NOT NULL AND did_active
-	  AND (profile_active IS NOT TRUE OR (did_sec, did_nsec, did_sub) >= (profile_sec, profile_nsec, profile_sub))
+SELECT account_did, latest_us, id FROM (
+	SELECT account_did, did_us AS latest_us, id
+	FROM states WHERE did_until_us IS NOT NULL AND did_active
+	  AND (profile_active IS NOT TRUE OR did_us >= profile_us)
 	UNION ALL
-	SELECT account_did, profile_sec, profile_nsec, profile_sub, id
-	FROM states WHERE profile_until_sec IS NOT NULL AND profile_active
-	  AND (did_active IS NOT TRUE OR (profile_sec, profile_nsec, profile_sub) > (did_sec, did_nsec, did_sub))
+	SELECT account_did, profile_us, id
+	FROM states WHERE profile_until_us IS NOT NULL AND profile_active
+	  AND (did_active IS NOT TRUE OR profile_us > did_us)
 ) WHERE 1=1`
 
 const activeAccountTargetQueryUnfiltered = `WITH states AS NOT MATERIALIZED (
 	SELECT *,
-		(did_until_sec, did_until_nsec) > (?3, ?4) AS did_active,
-		(profile_until_sec, profile_until_nsec) > (?3, ?4) AND EXISTS (
+		did_until_us > ?3 AS did_active,
+		profile_until_us > ?3 AND EXISTS (
 			SELECT 1 FROM label_events e JOIN labeled_records r ON r.uri = e.subject_uri
 			WHERE e.id = account_label_state.profile_event_id AND r.deleted = 0
 			  AND (e.subject_cid = '' OR r.cid = e.subject_cid)
 		) AS profile_active
 	FROM account_label_state WHERE labeler_id = ?1 AND value_id = ?2
 )
-SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
-	SELECT account_did, did_sec AS latest_sec, did_nsec AS latest_nsec, did_sub AS latest_sub, id
-	FROM states WHERE did_until_sec IS NOT NULL AND did_active
-	  AND (profile_active IS NOT TRUE OR (did_sec, did_nsec, did_sub) >= (profile_sec, profile_nsec, profile_sub))
+SELECT account_did, latest_us, id FROM (
+	SELECT account_did, did_us AS latest_us, id
+	FROM states WHERE did_until_us IS NOT NULL AND did_active
+	  AND (profile_active IS NOT TRUE OR did_us >= profile_us)
 	UNION ALL
-	SELECT account_did, profile_sec, profile_nsec, profile_sub, id
-	FROM states WHERE profile_until_sec IS NOT NULL AND profile_active
-	  AND (did_active IS NOT TRUE OR (profile_sec, profile_nsec, profile_sub) > (did_sec, did_nsec, did_sub))
+	SELECT account_did, profile_us, id
+	FROM states WHERE profile_until_us IS NOT NULL AND profile_active
+	  AND (did_active IS NOT TRUE OR profile_us > did_us)
 ) WHERE 1=1`
 
 func (s *Store) listActiveAccountTargets(
 	ctx context.Context,
-	issuer int64,
-	value string,
-	nowSec, nowNsec int64,
+	issuer, valueID, nowUS int64,
 	before TargetPosition,
 	limit int,
 ) ([]targetCandidate, error) {
-	valueID, found, err := s.lookupValueID(ctx, value)
-	if err != nil || !found {
-		return nil, err
-	}
 	stmt := activeAccountTargetQuery
 	if !s.hasDeactivatedAccounts() {
 		stmt = activeAccountTargetQueryUnfiltered
 	}
-	args := []any{issuer, valueID, nowSec, nowNsec}
+	args := []any{issuer, valueID, nowUS}
 	if before.ID > 0 {
 		if before.Kind == TargetKindAccount {
-			stmt += " AND (latest_sec, latest_nsec, latest_sub, id) < (?, ?, ?, ?)"
-			args = append(args, before.Sec, before.Nsec, before.Sub, before.ID)
+			stmt += " AND (latest_us, id) < (?, ?)"
+			args = append(args, before.TimeUS, before.ID)
 		} else {
 			// On exact timestamp ties, accounts (kind=1) sort before records (kind=0),
-			// so a record cursor has already passed all accounts at before.(Sec,Nsec,Sub).
-			stmt += " AND (latest_sec, latest_nsec, latest_sub) < (?, ?, ?)"
-			args = append(args, before.Sec, before.Nsec, before.Sub)
+			// so a record cursor has already passed all accounts at before.TimeUS.
+			stmt += " AND latest_us < ?"
+			args = append(args, before.TimeUS)
 		}
 	}
-	stmt += " ORDER BY latest_sec DESC, latest_nsec DESC, latest_sub DESC, id DESC LIMIT ?"
+	stmt += " ORDER BY latest_us DESC, id DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.readDB.QueryContext(ctx, stmt, args...)
@@ -225,22 +215,20 @@ func (s *Store) listActiveAccountTargets(
 
 	out := make([]targetCandidate, 0, limit)
 	for rows.Next() {
-		var did, sub string
-		var sec, nsec, id int64
-		if err := rows.Scan(&did, &sec, &nsec, &sub, &id); err != nil {
+		var did string
+		var latestUS, id int64
+		if err := rows.Scan(&did, &latestUS, &id); err != nil {
 			return nil, err
 		}
 		out = append(out, targetCandidate{
 			target: ActiveTarget{
 				Subject:          did,
-				LatestActivityAt: time.Unix(sec, nsec).UTC(),
+				LatestActivityAt: microsToTime(latestUS),
 			},
 			pos: TargetPosition{
-				Sec:  sec,
-				Nsec: nsec,
-				Sub:  sub,
-				Kind: TargetKindAccount,
-				ID:   id,
+				TimeUS: latestUS,
+				Kind:   TargetKindAccount,
+				ID:     id,
 			},
 		})
 	}
@@ -249,16 +237,15 @@ func (s *Store) listActiveAccountTargets(
 
 func (s *Store) listActiveRecordTargets(
 	ctx context.Context,
-	issuer int64,
-	value string,
+	issuer, valueID int64,
 	collections []string,
-	nowSec, nowNsec int64,
+	nowUS int64,
 	before TargetPosition,
 	limit int,
 ) ([]targetCandidate, error) {
-	stmt := `SELECT e.subject_uri, e.subject_cid, e.created_sec, e.created_nsec, e.created_sub, e.id
+	stmt := `SELECT e.subject_uri, e.subject_cid, e.created_us, e.id
 		FROM label_events e INDEXED BY label_events_record_applications
-		WHERE e.labeler_id = ? AND e.value = ?
+		WHERE e.labeler_id = ? AND e.value_id = ?
 		  AND e.negated = 0
 		  AND e.subject_uri GLOB 'at://*/*/*'
 		  AND e.subject_uri NOT GLOB 'at://*/app.bsky.actor.profile/self'
@@ -266,14 +253,11 @@ func (s *Store) listActiveRecordTargets(
 		  AND e.subject_uri NOT GLOB 'at://*/*/*/*'
 		  AND instr(e.subject_uri, '#') = 0
 		  AND instr(e.subject_uri, '?') = 0
-		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))`
+		  AND (e.expires_us IS NULL OR e.expires_us > ?)`
 	if s.hasDeactivatedAccounts() {
-		stmt += ` AND NOT EXISTS (
-			SELECT 1 FROM deactivated_accounts d
-			WHERE d.did = substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-		  )`
+		stmt += ` AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = e.subject_did)`
 	}
-	args := []any{issuer, value, nowSec, nowSec, nowNsec}
+	args := []any{issuer, valueID, nowUS}
 
 	if len(collections) > 0 {
 		clauses := make([]string, len(collections))
@@ -285,26 +269,26 @@ func (s *Store) listActiveRecordTargets(
 	}
 	if before.ID > 0 {
 		if before.Kind == TargetKindRecord {
-			stmt += " AND (e.created_sec, e.created_nsec, e.created_sub, e.id) < (?, ?, ?, ?)"
-			args = append(args, before.Sec, before.Nsec, before.Sub, before.ID)
+			stmt += " AND (e.created_us, e.id) < (?, ?)"
+			args = append(args, before.TimeUS, before.ID)
 		} else {
 			// Accounts (kind=1) sort before records (kind=0) on exact timestamp ties,
-			// so records at before.(Sec,Nsec,Sub) still come after an account cursor.
-			stmt += " AND (e.created_sec, e.created_nsec, e.created_sub) <= (?, ?, ?)"
-			args = append(args, before.Sec, before.Nsec, before.Sub)
+			// so records at before.TimeUS still come after an account cursor.
+			stmt += " AND e.created_us <= ?"
+			args = append(args, before.TimeUS)
 		}
 	}
 	stmt += ` AND NOT EXISTS (
 			SELECT 1 FROM label_events newer INDEXED BY label_events_subject_created
 			WHERE newer.subject_uri = e.subject_uri
-			  AND newer.created_sec >= e.created_sec
+			  AND newer.created_us >= e.created_us
 			  AND newer.labeler_id = e.labeler_id
-			  AND newer.value = e.value
+			  AND newer.value_id = e.value_id
 			  AND newer.subject_cid = e.subject_cid
-			  AND (newer.created_sec, newer.created_nsec, newer.created_sub, newer.upstream_sequence, newer.batch_position, newer.id)
-			    > (e.created_sec, e.created_nsec, e.created_sub, e.upstream_sequence, e.batch_position, e.id)
+			  AND (newer.created_us, newer.upstream_sequence, newer.batch_position, newer.id)
+			    > (e.created_us, e.upstream_sequence, e.batch_position, e.id)
 		)
-		ORDER BY e.created_sec DESC, e.created_nsec DESC, e.created_sub DESC, e.id DESC
+		ORDER BY e.created_us DESC, e.id DESC
 		LIMIT ?`
 	args = append(args, limit)
 
@@ -316,23 +300,21 @@ func (s *Store) listActiveRecordTargets(
 
 	out := make([]targetCandidate, 0, limit)
 	for rows.Next() {
-		var uri, cid, sub string
-		var sec, nsec, id int64
-		if err := rows.Scan(&uri, &cid, &sec, &nsec, &sub, &id); err != nil {
+		var uri, cid string
+		var createdUS, id int64
+		if err := rows.Scan(&uri, &cid, &createdUS, &id); err != nil {
 			return nil, err
 		}
 		out = append(out, targetCandidate{
 			target: ActiveTarget{
 				Subject:          uri,
 				SubjectCID:       cid,
-				LatestActivityAt: time.Unix(sec, nsec).UTC(),
+				LatestActivityAt: microsToTime(createdUS),
 			},
 			pos: TargetPosition{
-				Sec:  sec,
-				Nsec: nsec,
-				Sub:  sub,
-				Kind: TargetKindRecord,
-				ID:   id,
+				TimeUS: createdUS,
+				Kind:   TargetKindRecord,
+				ID:     id,
 			},
 		})
 	}

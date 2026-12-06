@@ -11,27 +11,9 @@ import (
 	"pgregory.net/rapid"
 
 	"labelview/internal/labelutil"
-	"labelview/internal/store"
 )
 
-type exactInstant struct {
-	unixSec  int64
-	fraction string // exact 30-digit right-padded decimal fraction
-}
-
-func (a exactInstant) cmp(b exactInstant) int {
-	if a.unixSec < b.unixSec {
-		return -1
-	}
-	if a.unixSec > b.unixSec {
-		return 1
-	}
-	return strings.Compare(a.fraction, b.fraction)
-}
-
-func genRFC3339(t *rapid.T, label string) (string, exactInstant) {
-	// Keep years within 4-digit UTC RFC 3339 range [0001, 9998] so timezone
-	// offsets cannot push the UTC year outside 4 digits.
+func genRFC3339(t *rapid.T, label string) (string, time.Time) {
 	year := rapid.IntRange(1970, 2100).Draw(t, label+".year")
 	month := rapid.IntRange(1, 12).Draw(t, label+".month")
 	day := rapid.IntRange(1, 28).Draw(t, label+".day")
@@ -39,13 +21,10 @@ func genRFC3339(t *rapid.T, label string) (string, exactInstant) {
 	minute := rapid.IntRange(0, 59).Draw(t, label+".minute")
 	second := rapid.IntRange(0, 59).Draw(t, label+".second")
 
-	// Mix integer seconds, standard millisecond/microsecond/nanosecond
-	// fractions, sub-nanosecond fractions up to 30+ digits, and trailing zeros.
 	fracLen := rapid.OneOf(
 		rapid.Just(0),
 		rapid.IntRange(1, 9),
-		rapid.IntRange(10, 30),
-		rapid.IntRange(31, 35),
+		rapid.IntRange(10, 15),
 	).Draw(t, label+".fracLen")
 	var fracBuilder strings.Builder
 	for i := range fracLen {
@@ -53,11 +32,6 @@ func genRFC3339(t *rapid.T, label string) (string, exactInstant) {
 		fracBuilder.WriteByte(byte('0' + d))
 	}
 	frac := fracBuilder.String()
-
-	// Optionally append trailing zeros to exercise normalization equivalence.
-	if fracLen > 0 && rapid.Bool().Draw(t, label+".trailingZeros") {
-		frac += strings.Repeat("0", rapid.IntRange(1, 4).Draw(t, label+".zeroCount"))
-	}
 
 	offsetMinutes := 0
 	tz := "Z"
@@ -72,88 +46,38 @@ func genRFC3339(t *rapid.T, label string) (string, exactInstant) {
 		tz = fmt.Sprintf("%s%02d:%02d", sign, absMin/60, absMin%60)
 	}
 
-	// Build local wall-clock instant and shift to UTC independently of ParseTimestamp.
 	loc := time.FixedZone("gen", offsetMinutes*60)
-	wall := time.Date(year, time.Month(month), day, hour, minute, second, 0, loc)
+	var nsec int
+	if frac != "" {
+		padded := frac
+		if len(padded) > 9 {
+			padded = padded[:9]
+		}
+		for len(padded) < 9 {
+			padded += "0"
+		}
+		for i := range 9 {
+			nsec = nsec*10 + int(padded[i]-'0')
+		}
+	}
+	want := time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc).UTC()
 	raw := fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", year, month, day, hour, minute, second)
 	if frac != "" {
 		raw += "." + frac
 	}
 	raw += tz
-
-	normFrac := frac
-	if len(normFrac) > store.CreationKeyFractionDigits {
-		normFrac = normFrac[:store.CreationKeyFractionDigits]
-	}
-	padded := normFrac + strings.Repeat("0", store.CreationKeyFractionDigits-len(normFrac))
-	return raw, exactInstant{unixSec: wall.UTC().Unix(), fraction: padded}
+	return raw, want
 }
 
-func TestCreationKeyOrderingAndEquivalenceProperty(t *testing.T) {
+func TestParseTimestampProperty(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		rawA, exactA := genRFC3339(t, "a")
-		rawB, exactB := genRFC3339(t, "b")
-
-		// Deliberately generate close pairs half the time (same second,
-		// different sub-nanosecond fractions or different timezone offsets).
-		if rapid.Bool().Draw(t, "sameSecond") {
-			tsA, _, err := labelutil.ParseTimestamp(rawA)
-			if err != nil {
-				t.Fatalf("ParseTimestamp(%q) failed: %v", rawA, err)
-			}
-			sec := tsA.UTC()
-			fracLen := rapid.IntRange(0, 30).Draw(t, "bClose.fracLen")
-			var fb strings.Builder
-			for i := range fracLen {
-				fb.WriteByte(byte('0' + rapid.IntRange(0, 9).Draw(t, fmt.Sprintf("bClose.d%d", i))))
-			}
-			frac := fb.String()
-			offMin := rapid.IntRange(-720, 720).Draw(t, "bClose.offset")
-			loc := time.FixedZone("close", offMin*60)
-			local := sec.In(loc)
-			sign := "+"
-			absOff := offMin
-			if absOff < 0 {
-				sign = "-"
-				absOff = -absOff
-			}
-			rawB = fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute(), local.Second())
-			if frac != "" {
-				rawB += "." + frac
-			}
-			rawB += fmt.Sprintf("%s%02d:%02d", sign, absOff/60, absOff%60)
-			padded := frac + strings.Repeat("0", store.CreationKeyFractionDigits-len(frac))
-			exactB = exactInstant{unixSec: sec.Unix(), fraction: padded}
-		}
-
-		instantA, fracA, err := labelutil.ParseTimestamp(rawA)
+		raw, want := genRFC3339(t, "ts")
+		got, err := labelutil.ParseTimestamp(raw)
 		if err != nil {
-			t.Fatalf("ParseTimestamp(%q): %v", rawA, err)
+			t.Fatalf("ParseTimestamp(%q): %v", raw, err)
 		}
-		instantB, fracB, err := labelutil.ParseTimestamp(rawB)
-		if err != nil {
-			t.Fatalf("ParseTimestamp(%q): %v", rawB, err)
-		}
-
-		keyA := labelutil.CreationKey(instantA, fracA)
-		keyB := labelutil.CreationKey(instantB, fracB)
-
-		// CreationKey must be canonical and idempotent under NormalizeCreationKey.
-		if got := store.NormalizeCreationKey(keyA); got != keyA {
-			t.Fatalf("CreationKey(%q) = %q not idempotent under NormalizeCreationKey (%q)", rawA, keyA, got)
-		}
-		if got := store.NormalizeCreationKey(keyB); got != keyB {
-			t.Fatalf("CreationKey(%q) = %q not idempotent under NormalizeCreationKey (%q)", rawB, keyB, got)
-		}
-		if strings.HasSuffix(keyA, "Z") || strings.HasSuffix(keyA, ".") {
-			t.Fatalf("CreationKey(%q) = %q has unstripped suffix", rawA, keyA)
-		}
-
-		// Plain lexicographic comparison of keys must match exact chronological order.
-		wantCmp := exactA.cmp(exactB)
-		gotCmp := strings.Compare(keyA, keyB)
-		if wantCmp != gotCmp {
-			t.Fatalf("order mismatch for %q (%q) vs %q (%q): got %d, want %d", rawA, keyA, rawB, keyB, gotCmp, wantCmp)
+		if got.Location() != time.UTC || !got.Equal(want) {
+			t.Fatalf("ParseTimestamp(%q) = %v, want %v", raw, got, want)
 		}
 	})
 }
@@ -238,16 +162,9 @@ func FuzzParseTimestamp(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
-		instant, fraction, err := labelutil.ParseTimestamp(input)
+		instant, err := labelutil.ParseTimestamp(input)
 		if err != nil {
 			return
-		}
-		key := labelutil.CreationKey(instant, fraction)
-		if key == "" {
-			t.Fatalf("empty CreationKey for accepted timestamp %q", input)
-		}
-		if store.NormalizeCreationKey(key) != key {
-			t.Fatalf("non-normalized key %q for %q", key, input)
 		}
 		if instant.Location() != time.UTC {
 			t.Fatalf("instant not UTC: %v", instant)

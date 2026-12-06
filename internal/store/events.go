@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"time"
 )
 
 // ListServiceEvents returns stored labeler service declaration events in relay
@@ -35,9 +34,7 @@ func (s *Store) ListServiceEvents(ctx context.Context) ([]ServiceEvent, error) {
 	return events, rows.Err()
 }
 
-// ListEvents returns one page of a labeler's events, newest first by
-// creation time. Ordering and the page cursor use the full-precision
-// creation key, so fractional seconds beyond nanoseconds order correctly.
+// ListEvents returns one page of label events, newest first by creation time.
 func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, error) {
 	if query.Limit == 0 {
 		query.Limit = 50
@@ -52,17 +49,11 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 	var filter string
 	var arguments []any
 	if query.Subject != "" {
-		if subjectDID := accountDIDFromSubject(query.Subject); subjectDID != "" {
-			deactivated, err := s.IsAccountDeactivated(ctx, subjectDID)
-			if err != nil {
-				return EventPage{}, err
+		if subjectDID := accountDIDFromSubject(query.Subject); subjectDID != "" && s.isDeactivated(subjectDID) {
+			if query.BeforeID > 0 {
+				return EventPage{}, ErrInvalidCursor
 			}
-			if deactivated {
-				if query.BeforeID > 0 {
-					return EventPage{}, ErrInvalidCursor
-				}
-				return EventPage{Events: []Event{}}, nil
-			}
+			return EventPage{Events: []Event{}}, nil
 		}
 		filter = "e.subject_uri = ?"
 		arguments = []any{query.Subject}
@@ -106,31 +97,24 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 		}
 		filter = "e.labeler_id = ?"
 		if s.hasDeactivatedAccounts() {
-			filter += ` AND NOT EXISTS (
-				SELECT 1 FROM deactivated_accounts d
-				WHERE d.did = CASE
-					WHEN e.subject_uri GLOB 'at://did:*/*'
-					THEN substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-					ELSE e.subject_uri
-				END
-			)`
+			filter += ` AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = e.subject_did)`
 		}
 		arguments = []any{labelerID}
 	}
+
 	statement := `
 		SELECT e.id, e.sequence, e.upstream_sequence, e.batch_position, e.signature, l.did, e.subject_uri,
-			e.subject_cid, e.value, e.negated,
-			e.created_sec, e.created_nsec, e.expires_sec, e.expires_nsec,
-			e.received_sec, e.received_nsec, e.raw_cbor
+			e.subject_cid, v.value, e.negated,
+			e.created_us, e.expires_us, e.received_us, e.raw_cbor
 		FROM label_events e
 		JOIN labeler_ids l ON l.id = e.labeler_id
+		JOIN label_values v ON v.id = e.value_id
 		WHERE ` + filter
 	if query.BeforeID > 0 {
-		var createdSec, createdNsec int64
-		var createdSub string
+		var createdUS int64
 		err := s.readDB.QueryRowContext(ctx, `
-			SELECT e.created_sec, e.created_nsec, e.created_sub FROM label_events e WHERE `+filter+` AND e.id = ?`,
-			append(append([]any{}, arguments...), query.BeforeID)...).Scan(&createdSec, &createdNsec, &createdSub)
+			SELECT e.created_us FROM label_events e WHERE `+filter+` AND e.id = ?`,
+			append(append([]any{}, arguments...), query.BeforeID)...).Scan(&createdUS)
 		if errors.Is(err, sql.ErrNoRows) {
 			return EventPage{}, ErrInvalidCursor
 		}
@@ -141,12 +125,12 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 		if query.Reverse {
 			cmp = ">"
 		}
-		statement += " AND (e.created_sec, e.created_nsec, e.created_sub, e.id) " + cmp + " (?, ?, ?, ?)"
-		arguments = append(arguments, createdSec, createdNsec, createdSub, query.BeforeID)
+		statement += " AND (e.created_us, e.id) " + cmp + " (?, ?)"
+		arguments = append(arguments, createdUS, query.BeforeID)
 	}
-	order := " ORDER BY e.created_sec DESC, e.created_nsec DESC, e.created_sub DESC, e.id DESC LIMIT ?"
+	order := " ORDER BY e.created_us DESC, e.id DESC LIMIT ?"
 	if query.Reverse {
-		order = " ORDER BY e.created_sec ASC, e.created_nsec ASC, e.created_sub ASC, e.id ASC LIMIT ?"
+		order = " ORDER BY e.created_us ASC, e.id ASC LIMIT ?"
 	}
 	statement += order
 	arguments = append(arguments, query.Limit+1)
@@ -174,25 +158,24 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 
 func scanEvent(rows *sql.Rows) (Event, error) {
 	var event Event
-	var sequence, expiresSec sql.NullInt64
-	var createdSec, createdNsec, expiresNsec, receivedSec, receivedNsec int64
+	var sequence, expiresUS sql.NullInt64
+	var createdUS, receivedUS int64
 	err := rows.Scan(&event.ID, &sequence, &event.UpstreamSequence,
 		&event.BatchPosition, &event.Signature, &event.LabelerDID, &event.SubjectURI,
 		&event.SubjectCID, &event.Value, &event.Negated,
-		&createdSec, &createdNsec, &expiresSec, &expiresNsec,
-		&receivedSec, &receivedNsec, &event.RawCBOR)
+		&createdUS, &expiresUS, &receivedUS, &event.RawCBOR)
 	if err != nil {
 		return Event{}, err
 	}
 	if sequence.Valid {
 		event.Sequence = sequence.Int64
 	}
-	event.CreatedAt = time.Unix(createdSec, createdNsec).UTC()
-	if receivedSec != 0 || receivedNsec != 0 {
-		event.ReceivedAt = time.Unix(receivedSec, receivedNsec).UTC()
+	event.CreatedAt = microsToTime(createdUS)
+	if receivedUS != 0 {
+		event.ReceivedAt = microsToTime(receivedUS)
 	}
-	if expiresSec.Valid {
-		value := time.Unix(expiresSec.Int64, expiresNsec).UTC()
+	if expiresUS.Valid {
+		value := microsToTime(expiresUS.Int64)
 		event.ExpiresAt = &value
 	}
 	return event, nil

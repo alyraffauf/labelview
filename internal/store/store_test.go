@@ -248,14 +248,14 @@ func TestUpgradeFromV1(t *testing.T) {
 		t.Fatalf("upgraded event with NULL expires/sig = %+v", page.Events[1])
 	}
 
-	// Fresh sub-nanosecond row orders cleanly against migrated rows.
-	createdAtTime, err := time.Parse(time.RFC3339, "2026-01-01T12:00:00.5000000005Z")
+	// Fresh microsecond row orders cleanly against migrated rows.
+	createdAtTime, err := time.Parse(time.RFC3339Nano, "2026-01-01T12:00:00.500001Z")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := upgraded.ApplyFrame(ctx, Frame{Sequence: 200, ReceivedAt: time.Now(), Events: []Event{{
 		LabelerDID: "did:plc:labeler", SubjectURI: "did:plc:old-c", Value: "new",
-		CreatedAt: createdAtTime, CreatedKey: "2026-01-01T12:00:00.5000000005",
+		CreatedAt: createdAtTime,
 	}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestCompactStorageV2FeaturesAndQueryPlans(t *testing.T) {
 			Events: []Event{{
 				UpstreamSequence: 1, BatchPosition: 0, LabelerDID: "did:plc:lbl1",
 				SubjectURI: "at://did:plc:repo1/app.bsky.feed.post/3k1", Value: "spam",
-				CreatedAt: base, CreatedKey: "2026-06-01T12:00:00.123456",
+				CreatedAt: base,
 			}},
 		},
 		{
@@ -406,14 +406,14 @@ func TestCompactStorageV2FeaturesAndQueryPlans(t *testing.T) {
 		"repo_sort": {
 			sql: `SELECT r.id FROM labeled_records r
 				WHERE r.repo = ? AND r.deleted = 0
-				ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT 10`,
+				ORDER BY r.sort_us DESC, r.id DESC LIMIT 10`,
 			index: "labeled_records_repo_sort",
 			args:  []any{"did:plc:repo1"},
 		},
 		"repo_collection_sort": {
 			sql: `SELECT r.id FROM labeled_records r
 				WHERE r.repo = ? AND r.collection_id = ? AND r.deleted = 0
-				ORDER BY r.sort_sec DESC, r.sort_nsec DESC, r.sort_sub DESC, r.id DESC LIMIT 10`,
+				ORDER BY r.sort_us DESC, r.id DESC LIMIT 10`,
 			index: "labeled_records_repo_collection_sort",
 			args:  []any{"did:plc:repo1", int64(1)},
 		},
@@ -486,11 +486,11 @@ func TestUpgradeFromMigration11To12(t *testing.T) {
 	upgraded := openTestStore(t, dbPath)
 
 	accts, _, err := upgraded.ListLabeledAccounts(ctx, AccountQuery{LabelerDID: "did:plc:lbl1", Value: "porn", ActiveOnly: true, Limit: 10})
-	if err != nil || len(accts) != 1 || accts[0].DID != "did:plc:acct1" || accts[0].LatestSub != "7" {
+	if err != nil || len(accts) != 1 || accts[0].DID != "did:plc:acct1" || accts[0].LatestActivityAt.UnixMicro() != 1780000000500000 {
 		t.Fatalf("upgraded accounts = %+v, %v", accts, err)
 	}
 	recs, _, err := upgraded.ListLabeledRecords(ctx, RecordQuery{DID: "did:plc:repo1", Collection: "app.bsky.feed.post", Limit: 10})
-	if err != nil || len(recs) != 1 || recs[0].CID != "bafycid1" || recs[0].CreatedAt != "2026-05-28T20:26:45.1234567891Z" {
+	if err != nil || len(recs) != 1 || recs[0].CID != "bafycid1" || recs[0].CreatedAt != "2026-05-28T20:26:45.123456Z" {
 		t.Fatalf("upgraded records = %+v, %v", recs, err)
 	}
 	cols, err := upgraded.ListRepoCollections(ctx, "did:plc:repo1", false)

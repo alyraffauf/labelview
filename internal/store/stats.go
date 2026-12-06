@@ -79,7 +79,7 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 			coalesce(sum(applied_count), 0),
 			coalesce(sum(negated_count), 0),
 			count(*),
-			count(DISTINCT value)
+			count(DISTINCT value_id)
 		FROM labeler_values`).Scan(
 		&stats.TotalAppliedEvents,
 		&stats.TotalNegatedEvents,
@@ -155,14 +155,14 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 			v.applied,
 			v.negated,
 			v.vals,
-			v.latest_sec
+			v.latest_us
 		FROM (
 			SELECT
 				labeler_id,
 				sum(applied_count) AS applied,
 				sum(negated_count) AS negated,
 				count(*) AS vals,
-				max(latest_sec) AS latest_sec
+				max(latest_us) AS latest_us
 			FROM labeler_values
 			GROUP BY labeler_id
 			ORDER BY applied DESC
@@ -178,14 +178,14 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	defer topLabelerRows.Close()
 	for topLabelerRows.Next() {
 		var item LabelerStat
-		var latestSec int64
+		var latestUS int64
 		if err := topLabelerRows.Scan(
 			&item.DID, &item.Endpoint, &item.Status, &item.HistoryBasis,
-			&item.AppliedCount, &item.NegatedCount, &item.ValueCount, &latestSec,
+			&item.AppliedCount, &item.NegatedCount, &item.ValueCount, &latestUS,
 		); err != nil {
 			return Stats{}, err
 		}
-		item.LatestActivityAt = time.Unix(latestSec, 0).UTC()
+		item.LatestActivityAt = microsToTime(latestUS)
 		stats.TopLabelers = append(stats.TopLabelers, item)
 	}
 	if err := topLabelerRows.Err(); err != nil {
@@ -194,10 +194,11 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 
 	// Top label values network-wide.
 	topValRows, err := s.readDB.QueryContext(ctx, `
-		SELECT value, sum(applied_count) AS applied, sum(negated_count) AS negated, count(*) AS labelers
-		FROM labeler_values
-		GROUP BY value
-		ORDER BY applied DESC, value ASC
+		SELECT v.value, sum(lv.applied_count) AS applied, sum(lv.negated_count) AS negated, count(*) AS labelers
+		FROM labeler_values lv
+		JOIN label_values v ON v.id = lv.value_id
+		GROUP BY lv.value_id
+		ORDER BY applied DESC, v.value ASC
 		LIMIT 15`)
 	if err != nil {
 		return Stats{}, err

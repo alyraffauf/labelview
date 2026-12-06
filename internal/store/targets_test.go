@@ -82,10 +82,8 @@ func TestListActiveTargetsModelProperty(t *testing.T) {
 
 			// Deliberately allow frequent timestamp ties between accounts and records.
 			offsetSec := rapid.Int64Range(-10, 10).Draw(t, "offsetSec")
-			nsec := rapid.SampledFrom([]int{0, 500000000}).Draw(t, "nsec")
-			created := base.Add(time.Duration(offsetSec)*time.Second + time.Duration(nsec)*time.Nanosecond)
-			sub := rapid.SampledFrom([]string{"", "5"}).Draw(t, "sub")
-			createdKey := created.UTC().Format("2006-01-02T15:04:05.000000000") + sub
+			usec := rapid.SampledFrom([]int{0, 500000}).Draw(t, "usec")
+			created := base.Add(time.Duration(offsetSec)*time.Second + time.Duration(usec)*time.Microsecond)
 			negated := rapid.Bool().Draw(t, "negated")
 			var exp *time.Time
 			if !negated && rapid.Bool().Draw(t, "hasExpiry") {
@@ -102,7 +100,6 @@ func TestListActiveTargetsModelProperty(t *testing.T) {
 				Value:            val,
 				Negated:          negated,
 				CreatedAt:        created,
-				CreatedKey:       createdKey,
 				ExpiresAt:        exp,
 			}
 
@@ -139,9 +136,7 @@ func TestListActiveTargetsModelProperty(t *testing.T) {
 		recModel := map[recKey]refTargetEvent{}
 		for idx, ev := range allEvents {
 			te := refTargetEvent{
-				sec:         ev.CreatedAt.UTC().Unix(),
-				nsec:        int64(ev.CreatedAt.UTC().Nanosecond()),
-				sub:         extractSubNano(ev.CreatedKey),
+				timeUS:      timeToMicros(ev.CreatedAt),
 				upstreamSeq: ev.UpstreamSequence,
 				batchPos:    ev.BatchPosition,
 				id:          int64(idx + 1),
@@ -203,7 +198,7 @@ func TestListActiveTargetsModelProperty(t *testing.T) {
 							continue
 						}
 						key := wantKey{subject: did}
-						applied := time.Unix(e.sec, e.nsec).UTC()
+						applied := microsToTime(e.timeUS)
 						if applied.After(want[key]) {
 							want[key] = applied
 						}
@@ -222,7 +217,7 @@ func TestListActiveTargetsModelProperty(t *testing.T) {
 					if len(f.cols) > 0 && !slices.Contains(f.cols, col) {
 						continue
 					}
-					want[wantKey{subject: rk.uri, cid: rk.cid}] = time.Unix(te.sec, te.nsec).UTC()
+					want[wantKey{subject: rk.uri, cid: rk.cid}] = microsToTime(te.timeUS)
 				}
 			}
 
@@ -311,13 +306,13 @@ func TestListActiveTargetsQueryPlan(t *testing.T) {
 	}
 
 	checkPlan("accounts_branch", activeAccountTargetQuery+
-		" ORDER BY latest_sec DESC, latest_nsec DESC, latest_sub DESC, id DESC LIMIT 51",
-		[]string{"account_label_did_applications", "account_label_profile_applications"}, 1, int64(1), 1000, 0)
+		" ORDER BY latest_us DESC, id DESC LIMIT 51",
+		[]string{"account_label_did_applications", "account_label_profile_applications"}, 1, int64(1), int64(1000))
 
 	checkPlan("records_branch", `
-		SELECT e.subject_uri, e.subject_cid, e.created_sec, e.created_nsec, e.created_sub, e.id
+		SELECT e.subject_uri, e.subject_cid, e.created_us, e.id
 		FROM label_events e INDEXED BY label_events_record_applications
-		WHERE e.labeler_id = ? AND e.value = ?
+		WHERE e.labeler_id = ? AND e.value_id = ?
 		  AND e.negated = 0
 		  AND e.subject_uri GLOB 'at://*/*/*'
 		  AND e.subject_uri NOT GLOB 'at://*/app.bsky.actor.profile/self'
@@ -325,24 +320,21 @@ func TestListActiveTargetsQueryPlan(t *testing.T) {
 		  AND e.subject_uri NOT GLOB 'at://*/*/*/*'
 		  AND instr(e.subject_uri, '#') = 0
 		  AND instr(e.subject_uri, '?') = 0
-		  AND NOT EXISTS (
-		      SELECT 1 FROM deactivated_accounts d
-		      WHERE d.did = substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-		  )
-		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))
+		  AND (e.expires_us IS NULL OR e.expires_us > ?)
+		  AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = e.subject_did)
 		  AND NOT EXISTS (
 		      SELECT 1 FROM label_events newer INDEXED BY label_events_subject_created
 		      WHERE newer.subject_uri = e.subject_uri
-		        AND newer.created_sec >= e.created_sec
+		        AND newer.created_us >= e.created_us
 		        AND newer.labeler_id = e.labeler_id
-		        AND newer.value = e.value
+		        AND newer.value_id = e.value_id
 		        AND newer.subject_cid = e.subject_cid
-		        AND (newer.created_sec, newer.created_nsec, newer.created_sub, newer.upstream_sequence, newer.batch_position, newer.id)
-		          > (e.created_sec, e.created_nsec, e.created_sub, e.upstream_sequence, e.batch_position, e.id)
+		        AND (newer.created_us, newer.upstream_sequence, newer.batch_position, newer.id)
+		          > (e.created_us, e.upstream_sequence, e.batch_position, e.id)
 		  )
-		ORDER BY e.created_sec DESC, e.created_nsec DESC, e.created_sub DESC, e.id DESC
+		ORDER BY e.created_us DESC, e.id DESC
 		LIMIT 51`,
-		[]string{"label_events_record_applications", "label_events_subject_created"}, 1, "spam", 1000, 1000, 0)
+		[]string{"label_events_record_applications", "label_events_subject_created"}, 1, int64(1), int64(1000))
 }
 
 func TestActiveTargetsAfterDIDRemovalChecksProfileVersion(t *testing.T) {

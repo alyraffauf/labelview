@@ -312,7 +312,7 @@ func (s *Store) ApplyAccountTransitions(
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE labeled_records
-				SET next_lookup = CASE WHEN cid = '' AND created_sec IS NULL THEN ? ELSE ? END
+				SET next_lookup = CASE WHEN cid = '' AND created_us IS NULL THEN ? ELSE ? END
 				WHERE repo = ? AND next_lookup = ?`,
 				nowUnix, refreshUnix, tr.DID, parkedLookup); err != nil {
 				return TransitionStats{}, fmt.Errorf("unpark labeled records for %s: %w", tr.DID, err)
@@ -358,52 +358,47 @@ func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, did string) (in
 	prefixStart := "at://" + did + "/"
 	prefixEnd := "at://" + did + "0"
 
-	type stateKey struct {
-		labelerID int64
-		value     string
-	}
 	type valueDelta struct {
 		labelerID int64
-		value     string
+		valueID   int64
 		applied   int64
 		negated   int64
 	}
-	stateKeys := make(map[stateKey]struct{})
-	deltas := make(map[stateKey]*valueDelta)
-	addDelta := func(labelerID int64, value string, applied, negated int64, isAccountTarget bool) {
-		key := stateKey{labelerID: labelerID, value: value}
+	stateKeys := make(map[labelerValueKey]struct{})
+	deltas := make(map[labelerValueKey]*valueDelta)
+	addDelta := func(labelerID, valueID, applied, negated int64, isAccountTarget bool) {
+		key := labelerValueKey{labelerID: labelerID, valueID: valueID}
 		if isAccountTarget {
 			stateKeys[key] = struct{}{}
 		}
 		d := deltas[key]
 		if d == nil {
-			d = &valueDelta{labelerID: labelerID, value: value}
+			d = &valueDelta{labelerID: labelerID, valueID: valueID}
 			deltas[key] = d
 		}
 		d.applied += applied
 		d.negated += negated
 	}
 
-	// 1. Collect per-(labeler_id, value) deltas and account_label_state keys in
-	// two indexed passes (exact DID + record prefix range).
+	// 1. Collect per-(labeler_id, value_id) deltas and account_label_state keys
+	// in two indexed passes (exact DID + record prefix range).
 	didRows, err := tx.QueryContext(ctx, `
-		SELECT labeler_id, value,
+		SELECT labeler_id, value_id,
 			sum(CASE WHEN negated = 0 THEN 1 ELSE 0 END),
 			sum(CASE WHEN negated != 0 THEN 1 ELSE 0 END)
 		FROM label_events
 		WHERE subject_uri = ?
-		GROUP BY labeler_id, value`, did)
+		GROUP BY labeler_id, value_id`, did)
 	if err != nil {
 		return 0, fmt.Errorf("collect DID event deltas for %s: %w", did, err)
 	}
 	for didRows.Next() {
-		var labelerID, applied, negated int64
-		var value string
-		if err := didRows.Scan(&labelerID, &value, &applied, &negated); err != nil {
+		var labelerID, valueID, applied, negated int64
+		if err := didRows.Scan(&labelerID, &valueID, &applied, &negated); err != nil {
 			didRows.Close()
 			return 0, err
 		}
-		addDelta(labelerID, value, applied, negated, true)
+		addDelta(labelerID, valueID, applied, negated, true)
 	}
 	if err := didRows.Err(); err != nil {
 		didRows.Close()
@@ -412,24 +407,23 @@ func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, did string) (in
 	didRows.Close()
 
 	recRows, err := tx.QueryContext(ctx, `
-		SELECT labeler_id, value,
+		SELECT labeler_id, value_id,
 			sum(CASE WHEN negated = 0 THEN 1 ELSE 0 END),
 			sum(CASE WHEN negated != 0 THEN 1 ELSE 0 END),
 			max(CASE WHEN subject_uri = ? THEN 1 ELSE 0 END)
 		FROM label_events
 		WHERE subject_uri >= ? AND subject_uri < ?
-		GROUP BY labeler_id, value`, profileURI, prefixStart, prefixEnd)
+		GROUP BY labeler_id, value_id`, profileURI, prefixStart, prefixEnd)
 	if err != nil {
 		return 0, fmt.Errorf("collect record event deltas for %s: %w", did, err)
 	}
 	for recRows.Next() {
-		var labelerID, applied, negated, hasProfile int64
-		var value string
-		if err := recRows.Scan(&labelerID, &value, &applied, &negated, &hasProfile); err != nil {
+		var labelerID, valueID, applied, negated, hasProfile int64
+		if err := recRows.Scan(&labelerID, &valueID, &applied, &negated, &hasProfile); err != nil {
 			recRows.Close()
 			return 0, err
 		}
-		addDelta(labelerID, value, applied, negated, hasProfile != 0)
+		addDelta(labelerID, valueID, applied, negated, hasProfile != 0)
 	}
 	if err := recRows.Err(); err != nil {
 		recRows.Close()
@@ -439,17 +433,10 @@ func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, did string) (in
 
 	// 2. Delete account_label_state rows via exact unique-index lookups.
 	for k := range stateKeys {
-		valueID, found, err := s.lookupValueID(ctx, k.value)
-		if err != nil {
-			return 0, fmt.Errorf("lookup value id %q: %w", k.value, err)
-		}
-		if !found {
-			continue
-		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM account_label_state
 			WHERE labeler_id = ? AND value_id = ? AND account_did = ?`,
-			k.labelerID, valueID, did); err != nil {
+			k.labelerID, k.valueID, did); err != nil {
 			return 0, fmt.Errorf("delete account label state for %s: %w", did, err)
 		}
 	}
@@ -474,14 +461,14 @@ func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, did string) (in
 			UPDATE labeler_values
 			SET applied_count = max(0, applied_count - ?),
 				negated_count = max(0, negated_count - ?)
-			WHERE labeler_id = ? AND value = ?`,
-			d.applied, d.negated, d.labelerID, d.value); err != nil {
+			WHERE labeler_id = ? AND value_id = ?`,
+			d.applied, d.negated, d.labelerID, d.valueID); err != nil {
 			return 0, fmt.Errorf("decrement labeler_values for %s: %w", did, err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM labeler_values
-			WHERE labeler_id = ? AND value = ? AND applied_count <= 0 AND negated_count <= 0`,
-			d.labelerID, d.value); err != nil {
+			WHERE labeler_id = ? AND value_id = ? AND applied_count <= 0 AND negated_count <= 0`,
+			d.labelerID, d.valueID); err != nil {
 			return 0, fmt.Errorf("prune empty labeler_values for %s: %w", did, err)
 		}
 	}

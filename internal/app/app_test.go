@@ -515,9 +515,9 @@ func TestRunEndToEnd(t *testing.T) {
 	if !bytes.Equal(spam.RawLabel, spamRaw) {
 		t.Fatalf("raw label bytes changed: %x != %x", spam.RawLabel, spamRaw)
 	}
-	// The sub-nanosecond fraction is truncated in the datetime field but
-	// preserved in the raw label.
-	if !threat.CreatedAt.Equal(time.Date(2026, 11, 28, 3, 20, 0, 123456789, time.UTC)) {
+	// Sub-microsecond fractions are truncated in the indexed datetime field
+	// while preserved verbatim in the raw CBOR label.
+	if !threat.CreatedAt.Equal(time.Date(2026, 11, 28, 3, 20, 0, 123456000, time.UTC)) {
 		t.Fatalf("threat createdAt = %v", threat.CreatedAt)
 	}
 	if threat.RawLabel == nil || !bytes.Contains(threat.RawLabel, []byte("1234567895")) {
