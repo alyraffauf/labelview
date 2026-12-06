@@ -154,6 +154,7 @@ const activeAccountTargetQuery = `WITH states AS NOT MATERIALIZED (
 			  AND (e.subject_cid = '' OR r.cid = e.subject_cid)
 		) AS profile_active
 	FROM account_label_state WHERE labeler_id = ?1 AND value_id = ?2
+	  AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = account_label_state.account_did)
 )
 SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
 	SELECT account_did, did_sec AS latest_sec, did_nsec AS latest_nsec, did_sub AS latest_sub, id
@@ -242,6 +243,10 @@ func (s *Store) listActiveRecordTargets(
 		  AND e.subject_uri NOT GLOB 'at://*/*/*/*'
 		  AND instr(e.subject_uri, '#') = 0
 		  AND instr(e.subject_uri, '?') = 0
+		  AND NOT EXISTS (
+			SELECT 1 FROM deactivated_accounts d
+			WHERE d.did = substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
+		  )
 		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))`
 	args := []any{issuer, value, nowSec, nowSec, nowNsec}
 

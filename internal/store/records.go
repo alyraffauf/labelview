@@ -105,6 +105,13 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 	if query.Limit < 1 || query.Limit > 200 {
 		return nil, nil, ErrInvalidLimit
 	}
+	deactivated, err := s.IsAccountDeactivated(ctx, query.DID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if deactivated {
+		return []IndexedRecord{}, nil, nil
+	}
 	statement := `SELECT
 			r.id, r.uri, r.repo, c.nsid, r.cid,
 			r.created_sec, r.created_nsec, r.created_sub,
@@ -201,6 +208,13 @@ func (s *Store) ListLabeledRecords(ctx context.Context, query RecordQuery) ([]In
 // ListRepoCollections returns per-collection counts of labeled records for one
 // repo DID, ordered by collection NSID.
 func (s *Store) ListRepoCollections(ctx context.Context, did string, includeDeleted bool) ([]CollectionCount, error) {
+	deactivated, err := s.IsAccountDeactivated(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	if deactivated {
+		return []CollectionCount{}, nil
+	}
 	statement := `SELECT c.nsid, count(*)
 		FROM labeled_records r
 		JOIN record_collections c ON c.id = r.collection_id
@@ -233,10 +247,15 @@ func (s *Store) ListRepoCollections(ctx context.Context, did string, includeDele
 	return counts, rows.Err()
 }
 
-// DueRecords returns up to limit record URIs due for Slingshot enrichment.
+// DueRecords returns up to limit record URIs due for Slingshot enrichment,
+// skipping records owned by currently deactivated accounts so cached metadata
+// stays intact until the account reactivates.
 func (s *Store) DueRecords(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	rows, err := s.readDB.QueryContext(ctx,
-		"SELECT uri FROM labeled_records WHERE next_lookup <= ? ORDER BY next_lookup, id LIMIT ?",
+		`SELECT uri FROM labeled_records
+		WHERE next_lookup <= ?
+		  AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = labeled_records.repo)
+		ORDER BY next_lookup, id LIMIT ?`,
 		now.Unix(), limit)
 	if err != nil {
 		return nil, err

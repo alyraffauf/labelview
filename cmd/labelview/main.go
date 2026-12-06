@@ -18,6 +18,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 
 	"labelview/internal/app"
+	"labelview/internal/jetstream"
 	"labelview/internal/origin"
 	"labelview/internal/recordindex"
 	"labelview/internal/relay"
@@ -62,6 +63,9 @@ func main() {
 	flag.StringVar(&config.RecordResolverURL, "record-resolver",
 		envString("LABELVIEW_RECORD_RESOLVER", recordindex.DefaultURL),
 		"Slingshot origin for labeled record metadata enrichment (empty disables)")
+	flag.StringVar(&config.JetstreamURL, "jetstream-url",
+		envString("LABELVIEW_JETSTREAM_URL", jetstream.DefaultURL),
+		"Jetstream WebSocket subscribe URL for account deletion/deactivation tracking (empty disables)")
 	flag.IntVar(&config.RecordWorkers, "record-workers",
 		envInt("LABELVIEW_RECORD_WORKERS", recordindex.DefaultWorkers),
 		"concurrent labeled record metadata lookups")

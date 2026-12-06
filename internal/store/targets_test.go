@@ -325,6 +325,10 @@ func TestListActiveTargetsQueryPlan(t *testing.T) {
 		  AND e.subject_uri NOT GLOB 'at://*/*/*/*'
 		  AND instr(e.subject_uri, '#') = 0
 		  AND instr(e.subject_uri, '?') = 0
+		  AND NOT EXISTS (
+		      SELECT 1 FROM deactivated_accounts d
+		      WHERE d.did = substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
+		  )
 		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))
 		  AND NOT EXISTS (
 		      SELECT 1 FROM label_events newer INDEXED BY label_events_subject_created

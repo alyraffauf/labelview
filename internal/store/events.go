@@ -52,6 +52,18 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 	var filter string
 	var arguments []any
 	if query.Subject != "" {
+		if subjectDID := accountDIDFromSubject(query.Subject); subjectDID != "" {
+			deactivated, err := s.IsAccountDeactivated(ctx, subjectDID)
+			if err != nil {
+				return EventPage{}, err
+			}
+			if deactivated {
+				if query.BeforeID > 0 {
+					return EventPage{}, ErrInvalidCursor
+				}
+				return EventPage{Events: []Event{}}, nil
+			}
+		}
 		filter = "e.subject_uri = ?"
 		arguments = []any{query.Subject}
 		if strings.HasPrefix(query.Subject, "did:") {
@@ -92,7 +104,14 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 			}
 			return EventPage{Events: []Event{}}, nil
 		}
-		filter = "e.labeler_id = ?"
+		filter = `e.labeler_id = ? AND NOT EXISTS (
+			SELECT 1 FROM deactivated_accounts d
+			WHERE d.did = CASE
+				WHEN e.subject_uri GLOB 'at://did:*/*'
+				THEN substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
+				ELSE e.subject_uri
+			END
+		)`
 		arguments = []any{labelerID}
 	}
 	statement := `

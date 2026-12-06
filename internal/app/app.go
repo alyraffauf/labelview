@@ -16,6 +16,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 
 	"labelview/internal/httpapi"
+	"labelview/internal/jetstream"
 	"labelview/internal/origin"
 	"labelview/internal/recordindex"
 	"labelview/internal/relay"
@@ -41,6 +42,10 @@ type Config struct {
 	// metadata via blue.microcosm.repo.getRecordByUri. Empty disables
 	// background record enrichment.
 	RecordResolverURL string
+	// JetstreamURL is the Jetstream WebSocket subscribe endpoint used to follow
+	// AT Protocol account deletion and deactivation/reactivation notices. Empty
+	// disables Jetstream account lifecycle tracking.
+	JetstreamURL string
 	// RelayURL is the community labeler relay base URL. Empty uses
 	// relay.DefaultURL.
 	RelayURL string
@@ -143,6 +148,17 @@ func Run(ctx context.Context, config Config) error {
 		}
 	}
 
+	var accountLifecycle *jetstream.Consumer
+	if config.JetstreamURL != "" {
+		accountLifecycle, err = jetstream.New(config.JetstreamURL, db, logger)
+		if err != nil {
+			if closeErr := db.Close(); closeErr != nil {
+				logger.WarnContext(ctx, "close database after failed setup", "error", closeErr)
+			}
+			return err
+		}
+	}
+
 	collections, err := parseBackfillCollections(config.BackfillCollections)
 	if err != nil {
 		if closeErr := db.Close(); closeErr != nil {
@@ -234,6 +250,13 @@ func Run(ctx context.Context, config Config) error {
 			recordIndex.Run(runCtx)
 		}
 	}()
+	jetstreamDone := make(chan struct{})
+	go func() {
+		defer close(jetstreamDone)
+		if accountLifecycle != nil {
+			accountLifecycle.Run(runCtx)
+		}
+	}()
 	relayDone := make(chan error, 1)
 	go func() { relayDone <- client.Run(runCtx) }()
 	serveDone := make(chan error, 1)
@@ -294,6 +317,7 @@ func Run(ctx context.Context, config Config) error {
 	if backfillDone != nil {
 		<-backfillDone
 	}
+	<-jetstreamDone
 	<-recordDone
 	if err := db.Close(); runErr == nil {
 		runErr = err

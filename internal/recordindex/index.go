@@ -147,12 +147,22 @@ func (i *Index) Run(ctx context.Context) {
 	}
 }
 
+func isDeactivatedRepo(statusCode int, xrpcError, message string) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound {
+		return false
+	}
+	if xrpcError == "RepoDeactivated" {
+		return true
+	}
+	return xrpcError == "InvalidRequest" && strings.Contains(strings.ToLower(message), "deactivated")
+}
+
 func isPermanentMiss(statusCode int, xrpcError, message string) bool {
 	if statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound {
 		return false
 	}
 	switch xrpcError {
-	case "RecordNotFound", "RepoNotFound", "RepoTakendown", "RepoDeactivated":
+	case "RecordNotFound", "RepoNotFound", "RepoTakendown":
 		return true
 	case "InvalidRequest":
 		lower := strings.ToLower(message)
@@ -160,7 +170,6 @@ func isPermanentMiss(statusCode int, xrpcError, message string) bool {
 			"could not find repo",
 			"could not locate record",
 			"takendown",
-			"deactivated",
 			"failed to get did doc",
 			"invalid did",
 		} {
@@ -207,6 +216,9 @@ func (i *Index) lookup(ctx context.Context, uri string) (store.RecordLookupResul
 			Message string `json:"message"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&failure)
+		if isDeactivatedRepo(resp.StatusCode, failure.Error, failure.Message) {
+			return store.RecordLookupResult{Status: store.RecordLookupTransient}, nil
+		}
 		if isPermanentMiss(resp.StatusCode, failure.Error, failure.Message) {
 			return store.RecordLookupResult{Status: store.RecordLookupDeleted}, nil
 		}
