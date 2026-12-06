@@ -35,9 +35,9 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 	defer done()
 	defer tx.Rollback()
 
-	var insertStmt *sql.Stmt
+	writer := s.newEventWriter(tx)
+	defer writer.close()
 	var quarantineStmt *sql.Stmt
-	pendingLabelers := make(map[string]int64)
 	for _, frame := range frames {
 		// Claim the sequence before writing frame contents. A failed write rolls back the cursor too.
 		result, err := tx.ExecContext(ctx, `
@@ -89,70 +89,8 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 		if err := upsertLabelers(ctx, tx, frame.Labelers, false); err != nil {
 			return err
 		}
-		if len(frame.Events) > 0 && insertStmt == nil {
-			insertStmt, err = tx.PrepareContext(ctx, `
-				INSERT INTO label_events (sequence, upstream_sequence, batch_position, labeler_id,
-					subject_uri, subject_cid, value, negated,
-					created_sec, created_nsec, created_sub,
-					expires_sec, expires_nsec,
-					received_sec, received_nsec,
-					signature, raw_cbor, via, canonical_hash)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT DO NOTHING`)
-			if err != nil {
-				return fmt.Errorf("prepare relay label insert: %w", err)
-			}
-			defer insertStmt.Close()
-		}
 		for _, event := range frame.Events {
-			receivedAt := event.ReceivedAt
-			if receivedAt.IsZero() {
-				receivedAt = frame.ReceivedAt
-			}
-			var expiresAt string
-			var expiresSec any
-			var expiresNsec int64
-			if event.ExpiresAt != nil {
-				expUTC := event.ExpiresAt.UTC()
-				expiresAt = encodeTime(expUTC)
-				expiresSec = expUTC.Unix()
-				expiresNsec = int64(expUTC.Nanosecond())
-			}
-			createdUTC := event.CreatedAt.UTC()
-			createdAt := encodeTime(createdUTC)
-			createdSub := extractSubNano(event.CreatedKey)
-			var receivedSec, receivedNsec int64
-			if !receivedAt.IsZero() {
-				recUTC := receivedAt.UTC()
-				receivedSec = recUTC.Unix()
-				receivedNsec = int64(recUTC.Nanosecond())
-			}
-			labelerID, err := s.ensureLabelerID(ctx, tx, event.LabelerDID, pendingLabelers)
-			if err != nil {
-				return fmt.Errorf("insert label at position %d in relay frame %d: %w",
-					event.BatchPosition, frame.Sequence, err)
-			}
-			var signature []byte
-			if s.storeSignatures {
-				signature = event.Signature
-			}
-			var rawCBOR []byte
-			if s.storeRawCBOR {
-				rawCBOR = event.RawCBOR
-			}
-			hash := canonicalHash(event.LabelerDID, event.SubjectURI, event.SubjectCID,
-				event.Value, event.Negated, createdAt, expiresAt)
-			// The label's canonical identity may already have been backfilled
-			// from the labeler's own stream; keep the first copy and let the
-			// cursor claim proceed either way.
-			_, err = insertStmt.ExecContext(ctx,
-				frame.Sequence, event.UpstreamSequence, event.BatchPosition, labelerID,
-				event.SubjectURI, event.SubjectCID, event.Value, event.Negated,
-				createdUTC.Unix(), int64(createdUTC.Nanosecond()), createdSub,
-				expiresSec, expiresNsec,
-				receivedSec, receivedNsec,
-				signature, rawCBOR, ViaRelay, hash)
-			if err != nil {
+			if _, err := writer.insert(ctx, frame.Sequence, event.BatchPosition, ViaRelay, event, frame.ReceivedAt); err != nil {
 				return fmt.Errorf("insert label at position %d in relay frame %d: %w",
 					event.BatchPosition, frame.Sequence, err)
 			}
@@ -176,10 +114,13 @@ func (s *Store) ApplyFrames(ctx context.Context, frames []Frame) error {
 			}
 		}
 	}
+	if err := writer.flush(ctx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.cacheLabelerIDs(pendingLabelers)
+	writer.commitCaches()
 	return nil
 }
 

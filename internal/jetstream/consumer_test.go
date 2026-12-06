@@ -82,6 +82,11 @@ func TestConsumerHandlesAccountLifecycleAndCursorResume(t *testing.T) {
 				"did": bob, "time_us": int64(22_000_000), "kind": "account",
 				"account": map[string]any{"active": false, "did": bob, "status": "deleted", "time": "2026-12-06T12:01:02Z"},
 			})
+			// Identity frame should advance time_us via fast scan without JSON decoding.
+			send(map[string]any{
+				"did": "did:plc:ident999999999999999999", "time_us": int64(23_000_000), "kind": "identity",
+				"identity": map[string]any{"did": "did:plc:ident999999999999999999", "handle": "example.bsky.social"},
+			})
 			// Close connection after a brief pause so consumer processes and reconnects with cursor.
 			time.Sleep(150 * time.Millisecond)
 			_ = conn.Close(websocket.StatusGoingAway, "rotate")
@@ -149,8 +154,8 @@ func TestConsumerHandlesAccountLifecycleAndCursorResume(t *testing.T) {
 	if !strings.Contains(q1, "wantedCollections="+wantedCollectionFilter) || strings.Contains(q1, "cursor=") {
 		t.Fatalf("unexpected initial Jetstream query: %q", q1)
 	}
-	if !strings.Contains(q2, "cursor=17000000") {
-		t.Fatalf("expected reconnect cursor=17000000 (22s - 5s overlap), got %q", q2)
+	if !strings.Contains(q2, "cursor=18000000") {
+		t.Fatalf("expected reconnect cursor=18000000 (23s - 5s overlap), got %q", q2)
 	}
 
 	// Reactivate Alice and verify her labels reappear immediately.

@@ -76,6 +76,8 @@ type Store struct {
 	valueIDs           map[string]int64
 	collectionMu       sync.RWMutex
 	collectionIDs      map[string]int64
+	deactivatedMu      sync.RWMutex
+	deactivated        map[string]struct{}
 	writeGateMu        sync.Mutex
 	writeGateCond      *sync.Cond
 	writerBusy         bool
@@ -469,8 +471,13 @@ func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, er
 		labelerIDs:         make(map[string]int64),
 		valueIDs:           make(map[string]int64),
 		collectionIDs:      make(map[string]int64),
+		deactivated:        make(map[string]struct{}),
 	}
 	s.writeGateCond = sync.NewCond(&s.writeGateMu)
+	if err := s.loadDeactivatedAccounts(ctx); err != nil {
+		s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -573,6 +580,68 @@ func (s *Store) cacheLabelerIDs(pending map[string]int64) {
 		s.labelerIDs[did] = id
 	}
 	s.labelerMu.Unlock()
+}
+
+func (s *Store) ensureValueID(ctx context.Context, tx *sql.Tx, value string, pending map[string]int64) (int64, error) {
+	if id, ok := pending[value]; ok {
+		return id, nil
+	}
+	s.valueMu.RLock()
+	id, ok := s.valueIDs[value]
+	s.valueMu.RUnlock()
+	if ok {
+		return id, nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO label_values (value) VALUES (?) ON CONFLICT (value) DO NOTHING`, value); err != nil {
+		return 0, fmt.Errorf("intern label value %q: %w", value, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM label_values WHERE value = ?`, value).Scan(&id); err != nil {
+		return 0, fmt.Errorf("lookup label value ID %q: %w", value, err)
+	}
+	pending[value] = id
+	return id, nil
+}
+
+func (s *Store) cacheValueIDs(pending map[string]int64) {
+	if len(pending) == 0 {
+		return
+	}
+	s.valueMu.Lock()
+	for value, id := range pending {
+		s.valueIDs[value] = id
+	}
+	s.valueMu.Unlock()
+}
+
+func (s *Store) ensureCollectionID(ctx context.Context, tx *sql.Tx, nsid string, pending map[string]int64) (int64, error) {
+	if id, ok := pending[nsid]; ok {
+		return id, nil
+	}
+	s.collectionMu.RLock()
+	id, ok := s.collectionIDs[nsid]
+	s.collectionMu.RUnlock()
+	if ok {
+		return id, nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO record_collections (nsid) VALUES (?) ON CONFLICT (nsid) DO NOTHING`, nsid); err != nil {
+		return 0, fmt.Errorf("intern collection %q: %w", nsid, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM record_collections WHERE nsid = ?`, nsid).Scan(&id); err != nil {
+		return 0, fmt.Errorf("lookup collection ID %q: %w", nsid, err)
+	}
+	pending[nsid] = id
+	return id, nil
+}
+
+func (s *Store) cacheCollectionIDs(pending map[string]int64) {
+	if len(pending) == 0 {
+		return
+	}
+	s.collectionMu.Lock()
+	for nsid, id := range pending {
+		s.collectionIDs[nsid] = id
+	}
+	s.collectionMu.Unlock()
 }
 
 func (s *Store) lookupLabelerID(ctx context.Context, did string) (int64, bool, error) {

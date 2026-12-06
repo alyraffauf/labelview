@@ -104,14 +104,17 @@ func (s *Store) ListEvents(ctx context.Context, query EventQuery) (EventPage, er
 			}
 			return EventPage{Events: []Event{}}, nil
 		}
-		filter = `e.labeler_id = ? AND NOT EXISTS (
-			SELECT 1 FROM deactivated_accounts d
-			WHERE d.did = CASE
-				WHEN e.subject_uri GLOB 'at://did:*/*'
-				THEN substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-				ELSE e.subject_uri
-			END
-		)`
+		filter = "e.labeler_id = ?"
+		if s.hasDeactivatedAccounts() {
+			filter += ` AND NOT EXISTS (
+				SELECT 1 FROM deactivated_accounts d
+				WHERE d.did = CASE
+					WHEN e.subject_uri GLOB 'at://did:*/*'
+					THEN substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
+					ELSE e.subject_uri
+				END
+			)`
+		}
 		arguments = []any{labelerID}
 	}
 	statement := `

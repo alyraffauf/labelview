@@ -113,21 +113,9 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 		return 0, 0, err
 	}
 
-	insertStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO label_events (sequence, upstream_sequence, batch_position, labeler_id,
-			subject_uri, subject_cid, value, negated,
-			created_sec, created_nsec, created_sub,
-			expires_sec, expires_nsec,
-			received_sec, received_nsec,
-			signature, raw_cbor, via, canonical_hash)
-		VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT DO NOTHING`)
-	if err != nil {
-		return 0, 0, fmt.Errorf("prepare origin label insert: %w", err)
-	}
-	defer insertStmt.Close()
+	writer := s.newEventWriter(tx)
+	defer writer.close()
 
-	pendingLabelers := make(map[string]int64)
 	var earliestSeq, latestSeq, rejected int64
 	var lastEventAt, lastError string
 	advanced := false
@@ -150,7 +138,7 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 			continue
 		}
 
-		frameApplied, frameDuplicated, err := s.insertOriginFrameEvents(ctx, tx, insertStmt, pendingLabelers, frame)
+		frameApplied, frameDuplicated, err := insertOriginFrameEvents(ctx, writer, frame)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -162,6 +150,9 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 		return 0, 0, nil
 	}
 
+	if err := writer.flush(ctx); err != nil {
+		return 0, 0, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE origins SET
 			cursor = ?,
@@ -181,7 +172,7 @@ func (s *Store) ApplyOriginFrames(ctx context.Context, frames []OriginFrame) (ap
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-	s.cacheLabelerIDs(pendingLabelers)
+	writer.commitCaches()
 	return applied, duplicated, nil
 }
 
@@ -213,31 +204,21 @@ func (s *Store) ApplyOriginGapFrames(ctx context.Context, frames []OriginFrame) 
 	defer done()
 	defer tx.Rollback()
 
-	insertStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO label_events (sequence, upstream_sequence, batch_position, labeler_id,
-			subject_uri, subject_cid, value, negated,
-			created_sec, created_nsec, created_sub,
-			expires_sec, expires_nsec,
-			received_sec, received_nsec,
-			signature, raw_cbor, via, canonical_hash)
-		VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT DO NOTHING`)
-	if err != nil {
-		return 0, 0, fmt.Errorf("prepare origin gap label insert: %w", err)
-	}
-	defer insertStmt.Close()
-
-	pendingLabelers := make(map[string]int64)
+	writer := s.newEventWriter(tx)
+	defer writer.close()
 	for _, frame := range frames {
 		if frame.RejectedReason != "" || len(frame.Events) == 0 {
 			continue
 		}
-		frameApplied, frameDuplicated, err := s.insertOriginFrameEvents(ctx, tx, insertStmt, pendingLabelers, frame)
+		frameApplied, frameDuplicated, err := insertOriginFrameEvents(ctx, writer, frame)
 		if err != nil {
 			return 0, 0, err
 		}
 		applied += frameApplied
 		duplicated += frameDuplicated
+	}
+	if err := writer.flush(ctx); err != nil {
+		return 0, 0, err
 	}
 	if applied > 0 || duplicated > 0 {
 		if _, err := tx.ExecContext(ctx, `
@@ -252,67 +233,22 @@ func (s *Store) ApplyOriginGapFrames(ctx context.Context, frames []OriginFrame) 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-	s.cacheLabelerIDs(pendingLabelers)
+	writer.commitCaches()
 	return applied, duplicated, nil
 }
 
-func (s *Store) insertOriginFrameEvents(
+func insertOriginFrameEvents(
 	ctx context.Context,
-	tx *sql.Tx,
-	insertStmt *sql.Stmt,
-	pendingLabelers map[string]int64,
+	writer *eventWriter,
 	frame OriginFrame,
 ) (applied int64, duplicated int64, err error) {
-	var receivedSec, receivedNsec int64
-	if !frame.ReceivedAt.IsZero() {
-		recUTC := frame.ReceivedAt.UTC()
-		receivedSec = recUTC.Unix()
-		receivedNsec = int64(recUTC.Nanosecond())
-	}
 	for position, event := range frame.Events {
-		var expiresAt string
-		var expiresSec any
-		var expiresNsec int64
-		if event.ExpiresAt != nil {
-			expUTC := event.ExpiresAt.UTC()
-			expiresAt = encodeTime(expUTC)
-			expiresSec = expUTC.Unix()
-			expiresNsec = int64(expUTC.Nanosecond())
-		}
-		createdUTC := event.CreatedAt.UTC()
-		createdAt := encodeTime(createdUTC)
-		createdSub := extractSubNano(event.CreatedKey)
-		labelerID, err := s.ensureLabelerID(ctx, tx, event.LabelerDID, pendingLabelers)
+		inserted, err := writer.insert(ctx, nil, position, ViaOrigin, event, frame.ReceivedAt)
 		if err != nil {
 			return 0, 0, fmt.Errorf("insert backfilled label at position %d in origin frame %d: %w",
 				position, frame.Seq, err)
 		}
-		var signature []byte
-		if s.storeSignatures {
-			signature = event.Signature
-		}
-		var rawCBOR []byte
-		if s.storeRawCBOR {
-			rawCBOR = event.RawCBOR
-		}
-		hash := canonicalHash(event.LabelerDID, event.SubjectURI, event.SubjectCID,
-			event.Value, event.Negated, createdAt, expiresAt)
-		insert, err := insertStmt.ExecContext(ctx,
-			event.UpstreamSequence, position, labelerID,
-			event.SubjectURI, event.SubjectCID, event.Value, event.Negated,
-			createdUTC.Unix(), int64(createdUTC.Nanosecond()), createdSub,
-			expiresSec, expiresNsec,
-			receivedSec, receivedNsec,
-			signature, rawCBOR, ViaOrigin, hash)
-		if err != nil {
-			return 0, 0, fmt.Errorf("insert backfilled label at position %d in origin frame %d: %w",
-				position, frame.Seq, err)
-		}
-		rows, err := insert.RowsAffected()
-		if err != nil {
-			return 0, 0, err
-		}
-		if rows == 1 {
+		if inserted {
 			applied++
 		} else {
 			duplicated++

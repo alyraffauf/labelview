@@ -247,14 +247,13 @@ func (s *Store) ListRepoCollections(ctx context.Context, did string, includeDele
 	return counts, rows.Err()
 }
 
-// DueRecords returns up to limit record URIs due for Slingshot enrichment,
-// skipping records owned by currently deactivated accounts so cached metadata
-// stays intact until the account reactivates.
+// DueRecords returns up to limit record URIs due for Slingshot enrichment.
+// Deactivated accounts have their next_lookup parked at parkedLookup so they
+// never block the head of labeled_records_lookup.
 func (s *Store) DueRecords(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT uri FROM labeled_records
 		WHERE next_lookup <= ?
-		  AND NOT EXISTS (SELECT 1 FROM deactivated_accounts d WHERE d.did = labeled_records.repo)
 		ORDER BY next_lookup, id LIMIT ?`,
 		now.Unix(), limit)
 	if err != nil {
@@ -285,17 +284,21 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 	defer done()
 	defer tx.Rollback()
 	for _, r := range results {
+		nextLookup := r.Next.Unix()
+		if repo, _, _, ok := ParseRecordURI(r.URI); ok && s.isDeactivated(repo) {
+			nextLookup = parkedLookup
+		}
 		switch r.Status {
 		case RecordLookupTransient:
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE labeled_records SET next_lookup = ? WHERE uri = ?",
-				r.Next.Unix(), r.URI); err != nil {
+				nextLookup, r.URI); err != nil {
 				return err
 			}
 		case RecordLookupDeleted:
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE labeled_records SET cid = '', deleted = 1, next_lookup = ? WHERE uri = ?",
-				r.Next.Unix(), r.URI); err != nil {
+				nextLookup, r.URI); err != nil {
 				return err
 			}
 		case RecordLookupLive:
@@ -336,7 +339,7 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 				sortSecArg,
 				sortSecArg, sortNsec,
 				sortSecArg, sortSub,
-				r.Next.Unix(), r.URI); err != nil {
+				nextLookup, r.URI); err != nil {
 				return err
 			}
 		}
@@ -345,13 +348,19 @@ func (s *Store) SaveRecordLookups(ctx context.Context, results []RecordLookupRes
 }
 
 // RequeueRecords marks labeled records (all, or for one repo DID) as due now
-// for Slingshot enrichment.
+// for Slingshot enrichment while leaving deactivated accounts parked.
 func (s *Store) RequeueRecords(ctx context.Context, repo string) (int64, error) {
+	if repo != "" && s.isDeactivated(repo) {
+		return 0, nil
+	}
 	statement := "UPDATE labeled_records SET next_lookup = 0"
 	var args []any
 	if repo != "" {
 		statement += " WHERE repo = ?"
 		args = append(args, repo)
+	} else if s.hasDeactivatedAccounts() {
+		statement += " WHERE next_lookup != ?"
+		args = append(args, parkedLookup)
 	}
 	result, err := s.db.ExecContext(ctx, statement, args...)
 	if err != nil {

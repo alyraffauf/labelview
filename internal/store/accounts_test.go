@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -129,30 +128,8 @@ func (st refAccountState) resolve(now time.Time) (status string, expiresAt *time
 	}
 }
 
-func parseAccountTarget(uri string) (did string, isProfile bool, ok bool) {
-	if strings.HasPrefix(uri, "did:") && !strings.Contains(uri, "/") {
-		parts := strings.SplitN(uri, ":", 3)
-		if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
-			return uri, false, true
-		}
-		return "", false, false
-	}
-	const prefix = "at://"
-	const suffix = "/app.bsky.actor.profile/self"
-	if strings.HasPrefix(uri, prefix) && strings.HasSuffix(uri, suffix) {
-		mid := uri[len(prefix) : len(uri)-len(suffix)]
-		if strings.HasPrefix(mid, "did:") && !strings.Contains(mid, "/") {
-			parts := strings.SplitN(mid, ":", 3)
-			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
-				return mid, true, true
-			}
-		}
-	}
-	return "", false, false
-}
-
 // TestAccountLabelStateModelProperty verifies that account_label_state
-// (maintained via triggers across relay and origin backfill) and
+// (maintained via eventWriter across relay and origin backfill) and
 // ListLabeledAccounts match an exact in-memory reference model across
 // out-of-order arrival, per-target removals and expirations, non-profile
 // records, sub-nanosecond timestamps, activeOnly, reverse, and pagination.

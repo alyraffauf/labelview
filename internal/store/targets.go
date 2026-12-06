@@ -166,6 +166,26 @@ SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
 	  AND (did_active IS NOT TRUE OR (profile_sec, profile_nsec, profile_sub) > (did_sec, did_nsec, did_sub))
 ) WHERE 1=1`
 
+const activeAccountTargetQueryUnfiltered = `WITH states AS NOT MATERIALIZED (
+	SELECT *,
+		(did_until_sec, did_until_nsec) > (?3, ?4) AS did_active,
+		(profile_until_sec, profile_until_nsec) > (?3, ?4) AND EXISTS (
+			SELECT 1 FROM label_events e JOIN labeled_records r ON r.uri = e.subject_uri
+			WHERE e.id = account_label_state.profile_event_id AND r.deleted = 0
+			  AND (e.subject_cid = '' OR r.cid = e.subject_cid)
+		) AS profile_active
+	FROM account_label_state WHERE labeler_id = ?1 AND value_id = ?2
+)
+SELECT account_did, latest_sec, latest_nsec, latest_sub, id FROM (
+	SELECT account_did, did_sec AS latest_sec, did_nsec AS latest_nsec, did_sub AS latest_sub, id
+	FROM states WHERE did_until_sec IS NOT NULL AND did_active
+	  AND (profile_active IS NOT TRUE OR (did_sec, did_nsec, did_sub) >= (profile_sec, profile_nsec, profile_sub))
+	UNION ALL
+	SELECT account_did, profile_sec, profile_nsec, profile_sub, id
+	FROM states WHERE profile_until_sec IS NOT NULL AND profile_active
+	  AND (did_active IS NOT TRUE OR (profile_sec, profile_nsec, profile_sub) > (did_sec, did_nsec, did_sub))
+) WHERE 1=1`
+
 func (s *Store) listActiveAccountTargets(
 	ctx context.Context,
 	issuer int64,
@@ -179,6 +199,9 @@ func (s *Store) listActiveAccountTargets(
 		return nil, err
 	}
 	stmt := activeAccountTargetQuery
+	if !s.hasDeactivatedAccounts() {
+		stmt = activeAccountTargetQueryUnfiltered
+	}
 	args := []any{issuer, valueID, nowSec, nowNsec}
 	if before.ID > 0 {
 		if before.Kind == TargetKindAccount {
@@ -243,11 +266,13 @@ func (s *Store) listActiveRecordTargets(
 		  AND e.subject_uri NOT GLOB 'at://*/*/*/*'
 		  AND instr(e.subject_uri, '#') = 0
 		  AND instr(e.subject_uri, '?') = 0
-		  AND NOT EXISTS (
+		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))`
+	if s.hasDeactivatedAccounts() {
+		stmt += ` AND NOT EXISTS (
 			SELECT 1 FROM deactivated_accounts d
 			WHERE d.did = substr(e.subject_uri, 6, instr(substr(e.subject_uri, 6), '/') - 1)
-		  )
-		  AND (e.expires_sec IS NULL OR e.expires_sec > ? OR (e.expires_sec = ? AND e.expires_nsec > ?))`
+		  )`
+	}
 	args := []any{issuer, value, nowSec, nowSec, nowNsec}
 
 	if len(collections) > 0 {

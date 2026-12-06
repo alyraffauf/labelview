@@ -5,6 +5,7 @@
 package jetstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/coder/websocket"
+
+	"labelview/internal/store"
 )
 
 const (
@@ -27,19 +30,25 @@ const (
 	// receiving account and identity events.
 	wantedCollectionFilter = "town.aly.labelview.none"
 	cursorReplayOverlapUS  = 5_000_000 // 5s overlap across reconnects
-	cursorFlushInterval    = 5 * time.Second
+	cursorFlushInterval    = 60 * time.Second
+	batchWindow            = 500 * time.Millisecond
+	maxBatchSize           = 64
 	dialTimeout            = 15 * time.Second
 	minReconnectDelay      = time.Second
 	maxReconnectDelay      = 30 * time.Second
+)
+
+var (
+	kindAccountCompact = []byte(`"kind":"account"`)
+	kindAccountSpaced  = []byte(`"kind": "account"`)
+	timeUSKey          = []byte(`"time_us":`)
 )
 
 // Store is the persistence contract used by the Jetstream consumer.
 type Store interface {
 	JetstreamCursor(context.Context) (int64, error)
 	SaveJetstreamCursor(context.Context, int64) error
-	DeactivateAccount(context.Context, string, time.Time, int64) error
-	ActivateAccount(context.Context, string, int64) (bool, error)
-	DeleteAccount(context.Context, string, int64) (int64, error)
+	ApplyAccountTransitions(context.Context, []store.AccountTransition, int64) (store.TransitionStats, error)
 }
 
 // Consumer subscribes to Jetstream account events and applies lifecycle
@@ -194,13 +203,54 @@ func (c *Consumer) consumeOnce(ctx context.Context) (bool, error) {
 	}()
 
 	var latestCursor int64
-	var persistedCursor int64 = savedCursor
-	flushCursor := func(flushCtx context.Context) {
-		if latestCursor > persistedCursor {
-			if err := c.store.SaveJetstreamCursor(flushCtx, latestCursor); err == nil {
-				persistedCursor = latestCursor
+	persistedCursor := savedCursor
+	pending := make([]store.AccountTransition, 0, maxBatchSize)
+
+	batchTimer := time.NewTimer(batchWindow)
+	if !batchTimer.Stop() {
+		<-batchTimer.C
+	}
+	batchArmed := false
+	stopBatchTimer := func() {
+		if !batchArmed {
+			return
+		}
+		if !batchTimer.Stop() {
+			select {
+			case <-batchTimer.C:
+			default:
 			}
 		}
+		batchArmed = false
+	}
+
+	flushPending := func(flushCtx context.Context, forceCursor bool) error {
+		stopBatchTimer()
+		if len(pending) > 0 {
+			stats, err := c.store.ApplyAccountTransitions(flushCtx, pending, latestCursor)
+			if err != nil {
+				return err
+			}
+			pending = pending[:0]
+			wrote := stats.Activated > 0 || stats.Deactivated > 0 || stats.Deleted > 0
+			if wrote && latestCursor > persistedCursor {
+				persistedCursor = latestCursor
+			}
+			if stats.DeletedEvents > 0 || stats.Activated > 0 {
+				c.logger.InfoContext(flushCtx, "applied account lifecycle batch",
+					"activated", stats.Activated,
+					"deactivated", stats.Deactivated,
+					"deleted", stats.Deleted,
+					"purged_events", stats.DeletedEvents)
+			}
+		}
+		if forceCursor && latestCursor > persistedCursor {
+			if err := c.store.SaveJetstreamCursor(flushCtx, latestCursor); err != nil {
+				return err
+			}
+			persistedCursor = latestCursor
+		}
+		return nil
 	}
 
 	defer func() {
@@ -208,9 +258,10 @@ func (c *Consumer) consumeOnce(ctx context.Context) (bool, error) {
 		conn.CloseNow()
 		<-pingDone
 		<-readerDone
-		if latestCursor > persistedCursor {
-			saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			flushCursor(saveCtx)
+		stopBatchTimer()
+		if len(pending) > 0 || latestCursor > persistedCursor {
+			saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = flushPending(saveCtx, true)
 			cancelSave()
 		}
 	}()
@@ -223,79 +274,114 @@ func (c *Consumer) consumeOnce(ctx context.Context) (bool, error) {
 		select {
 		case <-ctx.Done():
 			return progressed, ctx.Err()
+		case <-batchTimer.C:
+			batchArmed = false
+			if err := flushPending(ctx, false); err != nil {
+				return progressed, err
+			}
 		case <-flushTicker.C:
-			flushCursor(ctx)
+			if err := flushPending(ctx, true); err != nil {
+				return progressed, err
+			}
 		case msg := <-incoming:
 			if msg.err != nil {
 				return progressed, msg.err
 			}
-			if err := c.handleFrame(ctx, msg.data, &latestCursor, &persistedCursor); err != nil {
-				return progressed, err
-			}
+			tr, ok := parseAccountFrame(msg.data, &latestCursor)
 			progressed = true
+			if !ok {
+				continue
+			}
+			pending = append(pending, tr)
+			if len(pending) >= maxBatchSize {
+				if err := flushPending(ctx, false); err != nil {
+					return progressed, err
+				}
+			} else if !batchArmed {
+				batchTimer.Reset(batchWindow)
+				batchArmed = true
+			}
 		}
 	}
 }
 
-func (c *Consumer) handleFrame(ctx context.Context, data []byte, latestCursor, persistedCursor *int64) error {
+func isAccountFrame(data []byte) bool {
+	return bytes.Contains(data, kindAccountCompact) || bytes.Contains(data, kindAccountSpaced)
+}
+
+// extractTimeUS scans the JSON payload for "time_us":<int64> without
+// allocating or decoding non-account (identity) frames.
+func extractTimeUS(data []byte) int64 {
+	idx := bytes.Index(data, timeUSKey)
+	if idx < 0 {
+		return 0
+	}
+	i := idx + len(timeUSKey)
+	for i < len(data) && (data[i] == ' ' || data[i] == '\t') {
+		i++
+	}
+	var val int64
+	digits := 0
+	for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+		val = val*10 + int64(data[i]-'0')
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return 0
+	}
+	return val
+}
+
+func parseAccountFrame(data []byte, latestCursor *int64) (store.AccountTransition, bool) {
+	if !isAccountFrame(data) {
+		if ts := extractTimeUS(data); ts > *latestCursor {
+			*latestCursor = ts
+		}
+		return store.AccountTransition{}, false
+	}
+
 	var ev wireEvent
 	if err := json.Unmarshal(data, &ev); err != nil {
-		return nil // ignore malformed JSON frames
+		return store.AccountTransition{}, false
 	}
 	if ev.TimeUS > *latestCursor {
 		*latestCursor = ev.TimeUS
 	}
 	if ev.Kind != "account" || ev.Account == nil {
-		return nil
+		return store.AccountTransition{}, false
 	}
 	did := ev.Account.DID
 	if did == "" {
 		did = ev.DID
 	}
 	if _, err := syntax.ParseDID(did); err != nil {
-		return nil
+		return store.AccountTransition{}, false
 	}
 
 	if ev.Account.Active {
-		reactivated, err := c.store.ActivateAccount(ctx, did, ev.TimeUS)
-		if err != nil {
-			return fmt.Errorf("activate account %s: %w", did, err)
-		}
-		if reactivated {
-			if ev.TimeUS > *persistedCursor {
-				*persistedCursor = ev.TimeUS
-			}
-			c.logger.InfoContext(ctx, "reactivated account", "did", did)
-		}
-		return nil
+		return store.AccountTransition{
+			DID:    did,
+			Action: store.AccountActivate,
+		}, true
 	}
-
 	switch ev.Account.Status {
 	case "deactivated":
-		at := parseEventTime(ev.Account.Time, ev.TimeUS)
-		if err := c.store.DeactivateAccount(ctx, did, at, ev.TimeUS); err != nil {
-			return fmt.Errorf("deactivate account %s: %w", did, err)
-		}
-		if ev.TimeUS > *persistedCursor {
-			*persistedCursor = ev.TimeUS
-		}
-		c.logger.DebugContext(ctx, "deactivated account", "did", did)
+		return store.AccountTransition{
+			DID:    did,
+			Action: store.AccountDeactivate,
+			At:     parseEventTime(ev.Account.Time, ev.TimeUS),
+		}, true
 	case "deleted":
-		deletedEvents, err := c.store.DeleteAccount(ctx, did, ev.TimeUS)
-		if err != nil {
-			return fmt.Errorf("delete account %s: %w", did, err)
-		}
-		if deletedEvents > 0 {
-			if ev.TimeUS > *persistedCursor {
-				*persistedCursor = ev.TimeUS
-			}
-			c.logger.InfoContext(ctx, "purged deleted account", "did", did, "events", deletedEvents)
-		}
+		return store.AccountTransition{
+			DID:    did,
+			Action: store.AccountDelete,
+		}, true
 	default:
 		// Non-user takedown/suspension/throttled statuses stay visible so
 		// moderation labels (e.g. !takedown) remain inspectable.
+		return store.AccountTransition{}, false
 	}
-	return nil
 }
 
 func parseEventTime(raw string, timeUS int64) time.Time {
